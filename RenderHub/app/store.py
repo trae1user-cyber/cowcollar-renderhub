@@ -2,11 +2,17 @@
 
 Collections
 -----------
-decisions : one document per 13 s window decision.
-daily     : one document per cow per day (counts per behaviour and posture).
+decisions : one document per 13 s window decision. Raw rows. A TTL index removes
+            them after DATA_RETENTION_DAYS (default 180).
+daily     : one document per cow per LOCAL day (counts per behaviour and posture).
+blocks    : one document per cow, LOCAL day and 3-hour block (0..7).
 alerts    : heat / illness / collar-offline alerts, opened and closed.
 devices   : phone push tokens registered by the Android app.
 models    : GridFS bucket with the uploaded model files.
+_meta     : schema version for the summary migration.
+
+daily and blocks are small, derived from decisions, and stay forever. If the
+schema version is old, `ensure_summary_schema` rebuilds both from decisions.
 
 The memory fallback keeps the service running for a local test. Data is lost
 when the process stops.
@@ -19,7 +25,12 @@ import uuid
 from io import BytesIO
 from typing import Any
 
-from . import settings
+from pymongo import UpdateOne
+from pymongo.errors import PyMongoError
+
+from . import settings, timekeys as tk
+
+SUMMARY_SCHEMA_VERSION = 2
 
 
 def utcnow() -> dt.datetime:
@@ -41,6 +52,7 @@ class Store:
         self.bucket = None
         self._decisions: list[dict] = []
         self._daily: dict[str, dict] = {}
+        self._blocks: dict[str, dict] = {}
         self._alerts: list[dict] = []
         self._devices: dict[str, dict] = {}
         self._models: dict[str, bytes] = {}
@@ -56,10 +68,7 @@ class Store:
                 self.client = client
                 self.db = client[self.db_name]
                 self.bucket = GridFSBucket(self.db, bucket_name="models")
-                self.db.decisions.create_index([("cow_id", 1), ("at", -1)])
-                self.db.alerts.create_index([("cow_id", 1), ("status", 1), ("type", 1)])
-                self.db.devices.create_index([("token", 1)], unique=True)
-                self.db.devices.create_index([("cow_id", 1)])
+                self._ensure_indexes()
                 self.mode = "mongodb"
             except Exception as exc:  # noqa: BLE001
                 self.error = f"{type(exc).__name__}: {exc}"
@@ -70,30 +79,77 @@ class Store:
         else:
             print("[store] MONGODB_URI is empty, using memory storage.", flush=True)
 
-    # -- decisions ----------------------------------------------------------
-    def save_decision(self, doc: dict) -> None:
-        doc = dict(doc)
-        if self.db is not None:
-            self.db.decisions.insert_one(doc)
-            day = doc["at"][:10]
-            key = f"{doc['cow_id']}|{day}"
-            inc = {"total": 1,
-                   f"labels.{doc['behavior']}": 1,
-                   f"posture.{doc['posture']}": 1}
-            self.db.daily.update_one(
-                {"_id": key},
-                {"$setOnInsert": {"cow_id": doc["cow_id"], "date": day},
-                 "$inc": inc},
-                upsert=True)
-            return
-        self._decisions.append(doc)
-        key = f"{doc['cow_id']}|{doc['at'][:10]}"
-        row = self._daily.setdefault(key, {
-            "cow_id": doc["cow_id"], "date": doc["at"][:10], "total": 0,
-            "labels": {}, "posture": {}})
+    def _ensure_indexes(self) -> None:
+        assert self.db is not None
+        self.db.decisions.create_index([("cow_id", 1), ("at", -1)])
+        self.db.decisions.create_index([("cow_id", 1), ("local_day", 1)])
+        self.db.decisions.create_index([("cow_id", 1), ("behavior", 1)])
+        if settings.DATA_RETENTION_DAYS > 0:
+            self.db.decisions.create_index([("expire_at", 1)], expireAfterSeconds=0)
+        self.db.daily.create_index([("cow_id", 1), ("date", 1)])
+        self.db.blocks.create_index([("cow_id", 1), ("date", 1), ("block", 1)])
+        self.db.alerts.create_index([("cow_id", 1), ("status", 1), ("type", 1)])
+        self.db.alerts.create_index([("cow_id", 1), ("opened_at", -1)])
+        if settings.ALERT_RETENTION_DAYS > 0:
+            self.db.alerts.create_index([("expire_at", 1)], expireAfterSeconds=0)
+        self.db.devices.create_index([("token", 1)], unique=True)
+        self.db.devices.create_index([("cow_id", 1)])
+        if settings.DEVICE_RETENTION_DAYS > 0:
+            self.db.devices.create_index([("expire_at", 1)], expireAfterSeconds=0)
+
+    # -- derived summaries ---------------------------------------------------
+    @staticmethod
+    def _inc_fields(doc: dict) -> dict:
+        return {"total": 1,
+                f"labels.{doc['behavior']}": 1,
+                f"posture.{doc['posture']}": 1}
+
+    def _bump_memory(self, table: dict[str, dict], key: str, doc: dict,
+                     day: str, block: int | None = None) -> None:
+        row = table.get(key)
+        if row is None:
+            row = {"cow_id": doc["cow_id"], "date": day, "total": 0,
+                   "labels": {}, "posture": {}}
+            if block is not None:
+                row["block"] = block
+            table[key] = row
         row["total"] += 1
         row["labels"][doc["behavior"]] = row["labels"].get(doc["behavior"], 0) + 1
         row["posture"][doc["posture"]] = row["posture"].get(doc["posture"], 0) + 1
+
+    # -- decisions ----------------------------------------------------------
+    def save_decision(self, doc: dict) -> None:
+        doc = dict(doc)
+        moment = tk.parse_iso(doc.get("at")) or tk.utcnow()
+        day = tk.local_day(moment)
+        block = tk.block_index(moment)
+        doc.setdefault("local_day", day)
+        doc.setdefault("local_block", block)
+        now = tk.utcnow()
+        doc.setdefault("created_at", now)
+        if settings.DATA_RETENTION_DAYS > 0:
+            doc["expire_at"] = now + dt.timedelta(days=settings.DATA_RETENTION_DAYS)
+
+        if self.db is not None:
+            self.db.decisions.insert_one(doc)
+            inc = self._inc_fields(doc)
+            self.db.daily.update_one(
+                {"_id": f"{doc['cow_id']}|{day}"},
+                {"$setOnInsert": {"cow_id": doc["cow_id"], "date": day},
+                 "$inc": inc},
+                upsert=True)
+            self.db.blocks.update_one(
+                {"_id": f"{doc['cow_id']}|{day}|{block}"},
+                {"$setOnInsert": {"cow_id": doc["cow_id"], "date": day,
+                                  "block": block},
+                 "$inc": inc},
+                upsert=True)
+            return
+
+        self._decisions.append(doc)
+        self._bump_memory(self._daily, f"{doc['cow_id']}|{day}", doc, day)
+        self._bump_memory(self._blocks, f"{doc['cow_id']}|{day}|{block}", doc,
+                          day, block)
 
     def last_decision(self, cow_id: str) -> dict | None:
         if self.db is not None:
@@ -173,6 +229,110 @@ class Store:
         row = self._daily.get(f"{cow_id}|{date}")
         return dict(row) if row else None
 
+    def blocks_rows(self, cow_id: str, since_date: str, before_date: str) -> list[dict]:
+        """3-hour block summaries with since_date <= date < before_date."""
+        if self.db is not None:
+            cursor = self.db.blocks.find(
+                {"cow_id": cow_id, "date": {"$gte": since_date, "$lt": before_date}},
+                {"_id": 0}).sort([("date", 1), ("block", 1)])
+            return list(cursor)
+        rows = [dict(v) for v in self._blocks.values()
+                if v["cow_id"] == cow_id and since_date <= v["date"] < before_date]
+        return sorted(rows, key=lambda row: (row["date"], int(row.get("block") or 0)))
+
+    # -- schema migration ----------------------------------------------------
+    def ensure_summary_schema(self) -> bool:
+        """Rebuild daily + blocks from decisions once, using the local day key.
+
+        Safe to call on every start. Does nothing when the schema is current.
+        """
+        if self.db is None:
+            return False
+        try:
+            meta = self.db["_meta"].find_one({"_id": "summary_schema"})
+            if meta and int(meta.get("version") or 0) >= SUMMARY_SCHEMA_VERSION:
+                return False
+            cows = [c for c in self.db.decisions.distinct("cow_id") if c]
+            for cow in cows:
+                self.rebuild_summaries(cow)
+            self.db["_meta"].update_one(
+                {"_id": "summary_schema"},
+                {"$set": {"version": SUMMARY_SCHEMA_VERSION, "completed_at": tk.utcnow(),
+                          "local_offset_minutes": tk.offset_minutes()}},
+                upsert=True)
+            print(f"[store] rebuilt summaries for {len(cows)} cow(s)", flush=True)
+            return True
+        except Exception as exc:  # noqa: BLE001 - keep the service serving
+            print(f"[store] summary migration skipped: {type(exc).__name__}: {exc}",
+                  flush=True)
+            return False
+
+    def rebuild_summaries(self, cow_id: str) -> None:
+        """Delete derived daily/blocks for one cow and rebuild from decisions."""
+        if self.db is None:
+            return
+        # Backfill summary keys on old raw rows (pipeline update, Atlas 4.2+).
+        offset_ms = tk.offset_minutes() * 60 * 1000
+        retention_ms = settings.DATA_RETENTION_DAYS * 24 * 3600 * 1000
+        try:
+            self.db.decisions.update_many(
+                {"cow_id": cow_id, "local_day": {"$exists": False},
+                 "at": {"$type": "string"}},
+                [
+                    {"$set": {"_local_dt": {"$add": [
+                        {"$dateFromString": {"dateString": "$at"}}, offset_ms]}}},
+                    {"$set": {
+                        "local_day": {"$dateToString": {"format": "%Y-%m-%d",
+                                                        "date": "$_local_dt"}},
+                        "local_block": {"$toInt": {"$floor": {"$divide": [
+                            {"$hour": "$_local_dt"}, 3]}}},
+                        "created_at": {"$toDate": "$at"},
+                        "expire_at": {"$add": [{"$toDate": "$at"}, retention_ms]},
+                    }},
+                    {"$unset": "_local_dt"},
+                ])
+        except PyMongoError as exc:
+            print(f"[store] could not tag old decisions: {exc}", flush=True)
+
+        group: dict[str, Any] = {
+            "_id": {"day": "$local_day", "block": "$local_block"},
+            "total": {"$sum": 1},
+        }
+        for label in settings.BEHAVIORS:
+            group[label] = {"$sum": {"$cond": [{"$eq": ["$behavior", label]}, 1, 0]}}
+        for posture in settings.POSTURES:
+            group[posture] = {"$sum": {"$cond": [{"$eq": ["$posture", posture]}, 1, 0]}}
+        rows = list(self.db.decisions.aggregate([
+            {"$match": {"cow_id": cow_id, "local_day": {"$exists": True}}},
+            {"$group": group},
+        ]))
+        self.db.daily.delete_many({"cow_id": cow_id})
+        self.db.blocks.delete_many({"cow_id": cow_id})
+
+        daily_ops: list[UpdateOne] = []
+        block_ops: list[UpdateOne] = []
+        for row in rows:
+            key = row.get("_id") or {}
+            day = key.get("day")
+            block = int(key.get("block") or 0)
+            total = int(row.get("total") or 0)
+            if not day or total <= 0:
+                continue
+            labels = {label: int(row.get(label) or 0) for label in settings.BEHAVIORS}
+            postures = {posture: int(row.get(posture) or 0) for posture in settings.POSTURES}
+            doc = {"cow_id": cow_id, "date": day, "total": total,
+                   "labels": labels, "posture": postures}
+            daily_ops.append(UpdateOne(
+                {"_id": f"{cow_id}|{day}"}, {"$set": doc}, upsert=True))
+            block_doc = dict(doc, block=block)
+            block_ops.append(UpdateOne(
+                {"_id": f"{cow_id}|{day}|{block}"},
+                {"$set": block_doc}, upsert=True))
+        if daily_ops:
+            self.db.daily.bulk_write(daily_ops, ordered=False)
+        if block_ops:
+            self.db.blocks.bulk_write(block_ops, ordered=False)
+
     # -- alerts -------------------------------------------------------------
     def is_open(self, cow_id: str, kind: str) -> bool:
         if self.db is not None:
@@ -186,6 +346,8 @@ class Store:
         doc = {"cow_id": cow_id, "type": kind, "severity": severity,
                "message": message, "status": "open", "opened_at": at,
                "closed_at": None}
+        if settings.ALERT_RETENTION_DAYS > 0:
+            doc["expire_at"] = tk.utcnow() + dt.timedelta(days=settings.ALERT_RETENTION_DAYS)
         if self.db is not None:
             result = self.db.alerts.insert_one(dict(doc))
             return str(result.inserted_id)
@@ -226,9 +388,13 @@ class Store:
     def register_device(self, token: str, platform: str = "android", cow_id: str = "",
                         device_id: str = "", app_version: str = "") -> None:
         """Save or update one phone push token."""
+        now = tk.utcnow()
         doc = {"token": token, "platform": platform or "android",
                "cow_id": cow_id, "device_id": device_id,
-               "app_version": app_version, "updated_at": iso()}
+               "app_version": app_version, "updated_at": iso(now),
+               "updated_dt": now}
+        if settings.DEVICE_RETENTION_DAYS > 0:
+            doc["expire_at"] = now + dt.timedelta(days=settings.DEVICE_RETENTION_DAYS)
         if self.db is not None:
             self.db.devices.update_one({"token": token}, {"$set": doc}, upsert=True)
             return
@@ -273,3 +439,31 @@ class Store:
                 return stream.read()
             return None
         return self._models.get(name)
+
+    # -- data management ----------------------------------------------------
+    def stats(self) -> dict:
+        """Counts shown on the Device tab and /api/health."""
+        out: dict[str, Any] = {
+            "mode": self.mode,
+            "decisions": 0, "daily": 0, "blocks": 0, "alerts": 0,
+            "devices": 0, "models": len(self._models),
+            "retention_days": settings.DATA_RETENTION_DAYS,
+            "local_offset_minutes": tk.offset_minutes(),
+        }
+        if self.db is not None:
+            try:
+                out["decisions"] = int(self.db.decisions.count_documents({}))
+                out["daily"] = int(self.db.daily.count_documents({}))
+                out["blocks"] = int(self.db.blocks.count_documents({}))
+                out["alerts"] = int(self.db.alerts.count_documents({}))
+                out["devices"] = int(self.db.devices.count_documents({}))
+                out["models"] = int(self.db["models.files"].count_documents({}))
+            except Exception as exc:  # noqa: BLE001
+                out["error"] = f"{type(exc).__name__}: {exc}"
+            return out
+        out["decisions"] = len(self._decisions)
+        out["daily"] = len(self._daily)
+        out["blocks"] = len(self._blocks)
+        out["alerts"] = len(self._alerts)
+        out["devices"] = len(self._devices)
+        return out

@@ -51,6 +51,18 @@ Manual service without Blueprint: New > Web Service, root directory `RenderHub`,
 build `pip install -r requirements.txt`, start
 `uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
 
+## Dummy model for demo wiring
+
+`RenderHub/models/` currently holds a dummy model (still -> IDLE, moving ->
+WALKING). It is trained on synthetic MPU data by `python tools/train_dummy.py`
+and lives only in RenderHub; CowCollar_v2 and CowCollar_v3 are not changed. The
+`/api/health` output shows `"model": {"dummy": true, ...}` and the Android app
+shows "Dummy still/moving (demo)" on the Device tab.
+
+The first real `renderupload` replaces all three files, stores them in MongoDB
+GridFS, reloads the server at once and removes the dummy marker. No code change
+is needed.
+
 ## 3. Upload the current model: `renderupload`
 
 1. Copy `RenderHub/.env.example` to `RenderHub/.env` and fill:
@@ -124,8 +136,47 @@ recent decisions), **Alerts**, **Device** (collar link, sample rate, model info)
 ## Android app
 
 Native app in `CowCollarAndroid/` (Kotlin + Compose). Install the APK from
-`CowCollarAndroid/app/build/outputs/apk/debug/app-debug.apk` and enter the
-RenderHub URL on the first screen. See `CowCollarAndroid/README.md`.
+`CowCollarAndroid/app/build/outputs/apk/debug/app-debug.apk`. The Render URL
+is fixed inside the APK; there is no setup screen. See `CowCollarAndroid/README.md`.
+
+## Day-wise graphs and 3-hour baseline comparison
+
+All comparison work is done on Render and read by the app from `/api/compare`:
+
+- **Day-wise activity**: walking share for each local day, with the cow's
+  normal day as a dashed line.
+- **Day-wise behaviours**: 100% stacked bars (EATING, RUMINATING, IDLE, WALKING,
+  DRINKING, OTHER) for each local day.
+- **Today vs earlier days**: 8 lines of 3-hours (today bold, earlier days faint)
+  plus the dashed normal line.
+- **3-hour baseline check**: each 3-hour block of today is compared with the
+  same clock block on this cow's clean days (last 21 days). `100` = normal.
+  Alerts still use the hourly rules; the 3-hour view is for faster checking.
+
+Days and blocks use farm local time (`LOCAL_UTC_OFFSET_MINUTES`, default
+`330` = India +05:30). Change that value on Render if the farm is elsewhere.
+
+## Data management in MongoDB
+
+Database `cowcollar` has these collections:
+
+| Collection | Content | Kept |
+|---|---|---|
+| `decisions` | raw 13 s window decisions | 180 days (TTL index on `expire_at`) |
+| `daily` | per local day counts per behaviour/posture | forever |
+| `blocks` | per local day and 3-hour block counts | forever |
+| `alerts` | heat, illness, offline alerts | 365 days (TTL) |
+| `devices` | phone push tokens | 400 days without refresh (TTL) |
+| `models.files/chunks` | uploaded model files (GridFS) | latest copy |
+| `_meta` | summary schema version | forever |
+
+Indexes are created on start: `decisions (cow_id, at)`, `(cow_id, local_day)`,
+`(cow_id, behavior)`, `daily (cow_id, date)`, `blocks (cow_id, date, block)`,
+alerts and devices indexes. On first start after this update, old decisions are
+tagged with `local_day`/`local_block` and the derived `daily` and `blocks`
+collections are rebuilt once. Change retention with `DATA_RETENTION_DAYS`,
+`ALERT_RETENTION_DAYS`, `DEVICE_RETENTION_DAYS` on Render. `/api/health` has a
+`data` block with document counts.
 
 ## API
 
@@ -137,9 +188,10 @@ RenderHub URL on the first screen. See `CowCollarAndroid/README.md`.
 | GET | `/api/state` | current behaviour, today counts, device state |
 | GET | `/api/decisions?hours=24&limit=50` | decision history |
 | GET | `/api/timeline?hours=24` | one row per hour (UTC) |
-| GET | `/api/insights` | baseline, today indices, alerts |
-| GET | `/api/days?days=14` | daily history with shares for comparisons (Android app) |
-| GET | `/api/health` | service status, model status, storage mode |
+| GET | `/api/insights` | baseline, today indices, 3-hour blocks, alerts |
+| GET | `/api/days?days=14` | daily history with shares and indices |
+| GET | `/api/compare?days=14` | day-wise graphs, day profiles, 3-hour baseline comparison (Android app) |
+| GET | `/api/health` | service status, model status, storage mode, data counts |
 
 ## Good to know
 

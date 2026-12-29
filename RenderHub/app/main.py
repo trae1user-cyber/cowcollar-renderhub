@@ -26,7 +26,7 @@ from pathlib import Path
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import insights, push, settings
+from . import insights, push, settings, timekeys as tk
 from .features import FEATURE_NAMES
 from .pipeline import CowPipeline
 from .predictor import Predictor
@@ -47,6 +47,7 @@ def _iso(moment: dt.datetime | None = None) -> str:
 class Runtime:
     def __init__(self) -> None:
         self.store = Store(settings.MONGODB_URI, settings.MONGODB_DB)
+        self.store.ensure_summary_schema()
         self._restore_models()
         self.predictor = Predictor(settings.MODELS_DIR)
         self.predictor._mtime = None
@@ -95,7 +96,7 @@ class Runtime:
         last = self._last_eval.get(cow_id)
         if not force and last is not None and (now - last).total_seconds() < 60.0:
             return None
-        base = insights.compute_baseline(self.store, cow_id, now.date())
+        base = insights.compute_baseline(self.store, cow_id, tk.local_date(now))
         events = insights.evaluate(self.store, cow_id, base, now)
         self._last_eval[cow_id] = now
         if events:
@@ -359,7 +360,7 @@ def state(cow_id: str | None = None):
     now = _utcnow()
     pipeline = rt.pipeline_for(cow)
     device = pipeline.device_state()
-    today = now.date().isoformat()
+    today = tk.local_day(now)
     row = rt.store.daily_for(cow, today) or {}
     labels = row.get("labels") or {}
     total = int(row.get("total") or 0)
@@ -384,6 +385,7 @@ def state(cow_id: str | None = None):
         "ok": True,
         "cow_id": cow,
         "now": now.isoformat(timespec="seconds"),
+        "local_offset_minutes": tk.offset_minutes(),
         "device": device,
         "current": current,
         "today": today_block,
@@ -411,7 +413,7 @@ def timeline(cow_id: str | None = None,
     rt = get_runtime()
     cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
     now = _utcnow()
-    base = insights.compute_baseline(rt.store, cow, now.date())
+    base = insights.compute_baseline(rt.store, cow, tk.local_date(now))
     rows = insights.hourly_metrics(rt.store, cow, base, now, hours=hours)
     return {"ok": True, "cow_id": cow, "hours": hours,
             "now": now.isoformat(timespec="seconds"), "rows": rows}
@@ -424,7 +426,7 @@ def days(cow_id: str | None = None,
     rt = get_runtime()
     cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
     now = _utcnow()
-    today = now.date()
+    today = tk.local_date(now)
     start = today - dt.timedelta(days=days)
     rows = rt.store.daily_rows(cow, start.isoformat(), (today + dt.timedelta(days=1)).isoformat())
     base = insights.compute_baseline(rt.store, cow, today)
@@ -439,10 +441,21 @@ def days(cow_id: str | None = None,
             "seconds": total * WINDOW_SECONDS,
             "labels": {label: int(labels.get(label, 0) or 0) for label in settings.BEHAVIORS},
             "shares": shares,
+            "indices": insights.indices_for_shares(shares, base),
             "complete": row["date"] < today.isoformat(),
         })
     return {"ok": True, "cow_id": cow, "now": _iso(now), "today": today.isoformat(),
+            "local_offset_minutes": tk.offset_minutes(),
             "baseline": base, "days": out}
+
+
+@app.get("/api/compare")
+def compare(cow_id: str | None = None,
+            days: int = Query(14, ge=1, le=60)):
+    """Day-wise graphs + 3-hour block baseline comparison from Render."""
+    rt = get_runtime()
+    cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
+    return {"ok": True, **insights.compare(rt.store, cow, days=days)}
 
 
 @app.get("/api/insights")
@@ -468,6 +481,9 @@ def health():
         "window_samples": settings.WINDOW_SAMPLES,
         "sample_rate_hz": settings.SAMPLE_RATE_HZ,
         "api_key_set": bool(settings.API_KEY),
+        "local_utc_offset_minutes": tk.offset_minutes(),
+        "retention_days": settings.DATA_RETENTION_DAYS,
+        "data": rt.store.stats(),
     }
 
 

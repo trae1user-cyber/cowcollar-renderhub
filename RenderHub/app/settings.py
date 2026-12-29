@@ -124,5 +124,24 @@ HYSTERESIS_HOURS = 2
 
 MIN_DECISIONS_PER_HOUR = 40
 
+# -- local time (days and 3-hour blocks) --------------------------------------
+#: India Standard Time (+05:30). Change with LOCAL_UTC_OFFSET_MINUTES on Render.
+LOCAL_UTC_OFFSET_MINUTES = int(get("LOCAL_UTC_OFFSET_MINUTES", "330"))
+
+# -- 3-hour baseline comparison -----------------------------------------------
+#: A 3-hour block needs at least this many decisions to be used in a baseline.
+MIN_BLOCK_DECISIONS = int(get("MIN_BLOCK_DECISIONS", "100"))
+#: Days with the same clock block needed before that block is "ready".
+MIN_BLOCK_DAYS = int(get("MIN_BLOCK_DAYS", "3"))
+#: Days shown as lines in the eye-sight day profile chart.
+PROFILE_DAYS = int(get("PROFILE_DAYS", "7"))
+
+# -- data management in MongoDB -----------------------------------------------
+#: Raw window decisions older than this are removed by a MongoDB TTL index.
+#: Daily and 3-hour summaries are small and stay forever.
+DATA_RETENTION_DAYS = int(get("DATA_RETENTION_DAYS", "180"))
+ALERT_RETENTION_DAYS = int(get("ALERT_RETENTION_DAYS", "365"))
+DEVICE_RETENTION_DAYS = int(get("DEVICE_RETENTION_DAYS", "400"))
+
 #: True when a window the collar sent in a gap-free batch can be trusted even
 #: when this server was asleep in between requests. Kept for documentation.
