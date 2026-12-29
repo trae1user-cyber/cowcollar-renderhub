@@ -1,0 +1,192 @@
+"""One cow's live pipeline on the server.
+
+samples arrive in batches -> a gap-free deque -> one 325-sample window ->
+features -> model -> smoother -> one decision saved in the database.
+
+Same rules as CowCollar_v3 live.py, only the window comes from HTTP instead of
+a TCP socket.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import threading
+from collections import deque
+
+import numpy as np
+
+from . import settings
+from .smoothing import Smoother
+
+MODULUS = 65536
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+class CowPipeline:
+    def __init__(self, cow_id: str, device_id: str, predictor, store) -> None:
+        self.cow_id = cow_id
+        self.device_id = device_id
+        self.predictor = predictor
+        self.store = store
+        self.smoother = Smoother()
+        self._rows: deque[list[float]] = deque(maxlen=settings.WINDOW_SAMPLES)
+        self._last_t_ms: float | None = None
+        self._last_t_us: float | None = None
+        self._last_seq: int | None = None
+        # Clock anchor for one POST: wall time when the batch arrived and the
+        # t_ms of its last sample. A window that ended earlier in the batch is
+        # back-dated by the difference, so a batch uploaded later still gets
+        # its real hour in the database.
+        self._anchor_t_ms: float | None = None
+        self._anchor_wall: dt.datetime | None = None
+        self._arrivals: deque[float] = deque()
+        self.total = 0
+        self.gaps = 0
+        self.discarded = 0
+        self.windows = 0
+        self.last_seen: dt.datetime | None = None
+        self.last_decision: dict | None = None
+        self.predict_error = ""
+        self._lock = threading.Lock()
+
+    # -- input ----------------------------------------------------------------
+    def add_many(self, rows: list[tuple[int, float, list[float]]],
+                 end_t_ms: float | None = None) -> list[dict]:
+        """rows: (seq, t_ms, [ax, ay, az, gx, gy, gz]). Returns new decisions.
+
+        end_t_ms is the t_ms of the last sample the collar sent in this POST
+        (defaults to the last row). It is the anchor for back-dating decisions.
+        """
+        from time import monotonic
+
+        made: list[dict] = []
+        if not rows:
+            return made
+        with self._lock:
+            self._anchor_t_ms = float(rows[-1][1] if end_t_ms is None else end_t_ms)
+            self._anchor_wall = _now()
+            for seq, t_ms, vector in rows:
+                now_mono = monotonic()
+                self._arrivals.append(now_mono)
+                while self._arrivals and now_mono - self._arrivals[0] > 5.0:
+                    self._arrivals.popleft()
+                self.last_seen = _now()
+                self.total += 1
+
+                if self._last_seq is not None:
+                    delta = (seq - self._last_seq) % MODULUS
+                    if delta == 0:
+                        continue
+                    if delta < MODULUS // 2:
+                        self.gaps += delta - 1
+                self._last_seq = seq
+
+                if self._last_t_ms is not None:
+                    if self._last_t_ms - t_ms > 1000.0:
+                        # collar rebooted
+                        self._rows.clear()
+                        self.smoother.reset()
+                        self.discarded += 1
+                    elif t_ms - self._last_t_ms > settings.MAX_SAMPLE_GAP_S * 1000.0:
+                        if self._rows:
+                            self.discarded += 1
+                        self._rows.clear()
+                        self.smoother.reset()
+                self._last_t_ms = t_ms
+                self._rows.append(list(vector))
+
+                if len(self._rows) >= settings.WINDOW_SAMPLES:
+                    block = np.array(self._rows, dtype=np.float64)
+                    self._rows.clear()
+                    decision = self._decide(block)
+                    if decision is not None:
+                        made.append(decision)
+        return made
+
+    def _decide(self, block: np.ndarray) -> dict | None:
+        self.windows += 1
+        if not self.predictor.ready:
+            self.predict_error = self.predictor.error or "model not ready"
+            return None
+        try:
+            smoothed = self.smoother.update(self.predictor.predict(block))
+        except Exception as exc:  # noqa: BLE001 - keep serving other windows
+            self.predict_error = f"{type(exc).__name__}: {exc}"
+            return None
+        self.predict_error = ""
+        lag_s = 0.0
+        if (self._anchor_t_ms is not None and self._anchor_wall is not None
+                and self._last_t_ms is not None):
+            lag_s = (self._anchor_t_ms - self._last_t_ms) / 1000.0
+            # Guard against a strange clock (reboot inside one batch).
+            if lag_s < 0.0 or lag_s > 7 * 24 * 3600.0:
+                lag_s = 0.0
+        moment = _now() - dt.timedelta(seconds=lag_s)
+        at = moment.isoformat(timespec="seconds")
+        start = (moment - dt.timedelta(seconds=settings.WINDOW_SECONDS)).isoformat(timespec="seconds")
+        doc = {
+            "cow_id": self.cow_id,
+            "device_id": self.device_id,
+            "at": at,
+            "ts_start": start,
+            "ts_end": at,
+            "behavior": smoothed.behavior,
+            "behavior_conf": round(float(smoothed.behavior_confidence), 4),
+            "posture": smoothed.posture,
+            "posture_conf": round(float(smoothed.posture_confidence), 4),
+            "behavior_probabilities": {k: round(float(v), 4)
+                                       for k, v in smoothed.behavior_probabilities.items()},
+            "posture_probabilities": {k: round(float(v), 4)
+                                      for k, v in smoothed.posture_probabilities.items()},
+            "behavior_raw": smoothed.behavior_raw,
+            "posture_raw": smoothed.posture_raw,
+            "changed": bool(smoothed.changed),
+            "inconsistent": bool(smoothed.inconsistent),
+            "window_seconds": settings.WINDOW_SECONDS,
+            "model_saved_at": self.predictor.meta.get("saved_at"),
+        }
+        try:
+            self.store.save_decision(doc)
+        except Exception as exc:  # noqa: BLE001
+            self.predict_error = f"save failed: {type(exc).__name__}: {exc}"
+        self.last_decision = doc
+        return doc
+
+    # -- readings -------------------------------------------------------------
+    def reset_smoother(self) -> None:
+        with self._lock:
+            self.smoother.reset()
+
+    def hz(self) -> float:
+        from time import monotonic
+
+        now_mono = monotonic()
+        while self._arrivals and now_mono - self._arrivals[0] > 5.0:
+            self._arrivals.popleft()
+        if len(self._arrivals) < 2:
+            return 0.0
+        span = self._arrivals[-1] - self._arrivals[0]
+        return 0.0 if span <= 0 else (len(self._arrivals) - 1) / span
+
+    def device_state(self) -> dict:
+        now = _now()
+        silence = None if self.last_seen is None else round((now - self.last_seen).total_seconds(), 1)
+        return {
+            "cow_id": self.cow_id,
+            "device_id": self.device_id,
+            "online": silence is not None and silence <= 30.0,
+            "last_seen": self.last_seen.isoformat(timespec="seconds") if self.last_seen else None,
+            "silence": silence,
+            "hz": round(self.hz(), 1),
+            "total": self.total,
+            "gaps": self.gaps,
+            "discarded": self.discarded,
+            "windows": self.windows,
+            "fill": round(len(self._rows) / settings.WINDOW_SAMPLES, 3),
+            "have": len(self._rows),
+            "need": settings.WINDOW_SAMPLES,
+            "predict_error": self.predict_error,
+        }

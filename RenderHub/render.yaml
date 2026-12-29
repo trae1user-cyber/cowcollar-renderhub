@@ -1,0 +1,27 @@
+# Render Blueprint for the CowCollar cloud service.
+# In Render: New > Blueprint > pick the repo > Blueprint path: RenderHub/render.yaml
+services:
+  - type: web
+    name: cowcollar-renderhub
+    runtime: python
+    plan: free
+    region: singapore
+    rootDir: RenderHub
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.10"
+      # Set these two in the Render dashboard. Do NOT put real values here.
+      - key: MONGODB_URI
+        sync: false
+      - key: API_KEY
+        sync: false
+      # Firebase service account JSON (plain or base64). Empty = push skipped.
+      - key: FCM_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: MONGODB_DB
+        value: cowcollar
+      - key: COW_ID
+        value: cow-001

@@ -1,0 +1,503 @@
+"""RenderHub: the cloud half of the cow collar.
+
+Flow
+----
+1. The collar POSTs sample batches to /api/samples.
+2. Every 325 samples (13 s at 25 Hz) become one window -> features -> model ->
+   smoother -> one decision saved in MongoDB.
+3. The phone page (served from /) reads /api/state, /api/decisions,
+   /api/timeline and /api/insights.
+4. `renderupload` POSTs a new model to /api/model/upload; it is kept in MongoDB
+   GridFS and loaded at once, without a redeploy.
+
+Run locally:  uvicorn app.main:app --host 127.0.0.1 --port 8000
+On Render:    uvicorn app.main:app --host 0.0.0.0 --port $PORT
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import shutil
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+
+from . import insights, push, settings
+from .features import FEATURE_NAMES
+from .pipeline import CowPipeline
+from .predictor import Predictor
+from .store import Store
+
+WINDOW_SECONDS = settings.WINDOW_SECONDS
+
+
+def _utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _iso(moment: dt.datetime | None = None) -> str:
+    return (moment or _utcnow()).isoformat(timespec="seconds")
+
+
+# -- runtime -------------------------------------------------------------------
+class Runtime:
+    def __init__(self) -> None:
+        self.store = Store(settings.MONGODB_URI, settings.MONGODB_DB)
+        self._restore_models()
+        self.predictor = Predictor(settings.MODELS_DIR)
+        self.predictor._mtime = None
+        self.predictor.reload()
+        self.pipelines: dict[str, CowPipeline] = {}
+        self.push = push.PushNotifier(self.store, push.FcmSender.from_env())
+        self._last_eval: dict[str, dt.datetime] = {}
+
+    def _restore_models(self) -> None:
+        """Model files: MongoDB GridFS first, repo snapshot as fallback."""
+        settings.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        for name in settings.MODEL_FILES:
+            data = None
+            try:
+                data = self.store.get_model(name)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[model] could not read {name} from storage: {exc}", flush=True)
+            if data:
+                (settings.MODELS_DIR / name).write_bytes(data)
+        for name in settings.MODEL_FILES:
+            target = settings.MODELS_DIR / name
+            source = settings.BUNDLED_MODELS_DIR / name
+            if not target.exists() and source.exists():
+                shutil.copyfile(source, target)
+
+    def pipeline_for(self, cow_id: str, device_id: str | None = None) -> CowPipeline:
+        key = cow_id or settings.COW_ID
+        pipeline = self.pipelines.get(key)
+        if pipeline is None:
+            pipeline = CowPipeline(key, device_id or settings.DEVICE_ID,
+                                   self.predictor, self.store)
+            self.pipelines[key] = pipeline
+        elif device_id:
+            pipeline.device_id = device_id
+        return pipeline
+
+    def reload_model(self) -> bool:
+        self.predictor._mtime = None
+        self.predictor.reload()
+        for pipeline in self.pipelines.values():
+            pipeline.reset_smoother()
+        return self.predictor.ready
+
+    def evaluate_if_due(self, cow_id: str, force: bool = False) -> dict | None:
+        now = _utcnow()
+        last = self._last_eval.get(cow_id)
+        if not force and last is not None and (now - last).total_seconds() < 60.0:
+            return None
+        base = insights.compute_baseline(self.store, cow_id, now.date())
+        events = insights.evaluate(self.store, cow_id, base, now)
+        self._last_eval[cow_id] = now
+        if events:
+            for event in events:
+                print(f"[alert] {cow_id} {event['action']} {event['type']}: "
+                      f"{event.get('message', '')}", flush=True)
+            for result in self.push.notify_events(cow_id, events):
+                print(f"[push] {cow_id} {result.get('type')}: sent={result.get('sent')} "
+                      f"error={result.get('error')!r}", flush=True)
+        return base
+
+
+runtime: Runtime | None = None
+
+
+def get_runtime() -> Runtime:
+    global runtime
+    if runtime is None:
+        runtime = Runtime()
+    return runtime
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    rt = get_runtime()
+    print(f"[startup] storage={rt.store.mode} model_ready={rt.predictor.ready} "
+          f"error={rt.predictor.error!r}", flush=True)
+    yield
+
+
+app = FastAPI(title="CowCollar RenderHub", version="1.0", lifespan=lifespan)
+
+
+# -- helpers -------------------------------------------------------------------
+def check_key(x_api_key: str | None) -> None:
+    if settings.API_KEY and x_api_key != settings.API_KEY:
+        raise HTTPException(status_code=401, detail="Bad or missing X-API-Key")
+
+
+def parse_samples(body: bytes, content_type: str) -> tuple[list[tuple[int, float, list[float]]], dict]:
+    """Accept JSON batches or plain CSV lines (the same line the collar prints)."""
+    rows: list[tuple[int, float, list[float]]] = []
+    meta: dict = {}
+
+    def add_line(line: str) -> None:
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 9:
+            return
+        try:
+            seq = int(float(parts[0]))
+            t_ms = float(parts[1]) / 1000.0
+            vector = [float(x) for x in parts[2:8]]
+        except ValueError:
+            return
+        rows.append((seq, t_ms, vector))
+
+    text = body.decode("utf-8", errors="replace").strip()
+    if not text:
+        return rows, meta
+
+    if "json" in content_type.lower() or text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail=f"bad JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object")
+        meta = {"cow_id": data.get("cow_id"), "device_id": data.get("device_id")}
+        samples = data.get("samples") or data.get("rows") or data.get("lines") or []
+        if isinstance(samples, str):
+            samples = samples.splitlines()
+        for item in samples:
+            if isinstance(item, str):
+                add_line(item)
+                continue
+            if not isinstance(item, (list, tuple)) or len(item) < 8:
+                continue
+            try:
+                seq = int(float(item[0]))
+                t_ms = float(item[1]) / 1000.0
+                vector = [float(x) for x in item[2:8]]
+            except (TypeError, ValueError):
+                continue
+            rows.append((seq, t_ms, vector))
+        return rows, meta
+
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        add_line(line)
+    return rows, meta
+
+
+def validate_meta(data: bytes) -> str:
+    try:
+        meta = json.loads(data.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return f"model_meta.json is not valid JSON: {exc}"
+    if list(meta.get("features") or []) != list(FEATURE_NAMES):
+        return "Model feature list does not match this server. Retrain the model."
+    win = meta.get("window") or {}
+    if int(win.get("samples", -1)) != int(settings.WINDOW_SAMPLES):
+        return (f"Model window has {win.get('samples')} samples, server uses "
+                f"{settings.WINDOW_SAMPLES}. Retrain the model.")
+    if tuple((meta.get("behavior") or {}).get("labels") or []) != tuple(settings.BEHAVIORS):
+        return "Behavior labels mismatch. Retrain the model."
+    if tuple((meta.get("posture") or {}).get("labels") or []) != tuple(settings.POSTURES):
+        return "Posture labels mismatch. Retrain the model."
+    expected = len(FEATURE_NAMES) + (
+        len(settings.POSTURES) if settings.USE_POSTURE_CONTEXT else 0)
+    if int((meta.get("behavior") or {}).get("inputs", -1)) != expected:
+        return f"Behavior model input width must be {expected}. Retrain the model."
+    return ""
+
+
+# -- collar input --------------------------------------------------------------
+@app.post("/api/samples")
+async def post_samples(request: Request,
+                       x_api_key: str | None = Header(default=None),
+                       x_cow_id: str | None = Header(default=None),
+                       x_device_id: str | None = Header(default=None)):
+    check_key(x_api_key)
+    body = await request.body()
+    if len(body) > 2_000_000:
+        raise HTTPException(status_code=413, detail="batch too large (max 2 MB)")
+    rows, meta = parse_samples(body, request.headers.get("content-type", ""))
+    if not rows:
+        raise HTTPException(status_code=400, detail="no samples in body")
+    cow = (x_cow_id or meta.get("cow_id") or settings.COW_ID).strip() or settings.COW_ID
+    device = (x_device_id or meta.get("device_id") or settings.DEVICE_ID).strip() or settings.DEVICE_ID
+    rt = get_runtime()
+    pipeline = rt.pipeline_for(cow, device)
+    # The last row's t_ms anchors the batch time, so stored batches uploaded
+    # later get their real time in the database.
+    decisions = pipeline.add_many(rows, end_t_ms=rows[-1][1])
+    if decisions:
+        rt.evaluate_if_due(cow)
+    return {
+        "ok": True,
+        "accepted": len(rows),
+        "windows": len(decisions),
+        "last": decisions[-1] if decisions else None,
+        "device": pipeline.device_state(),
+    }
+
+
+# -- model upload --------------------------------------------------------------
+@app.post("/api/model/upload")
+async def upload_model(request: Request,
+                       file: str = Query(..., description="file name"),
+                       x_api_key: str | None = Header(default=None)):
+    check_key(x_api_key)
+    if file not in settings.MODEL_FILES:
+        raise HTTPException(status_code=400,
+                            detail=f"file must be one of {list(settings.MODEL_FILES)}")
+    data = await request.body()
+    if not data:
+        raise HTTPException(status_code=400, detail="empty file")
+    if len(data) > 60 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="file larger than 60 MB")
+    if file == "model_meta.json":
+        problem = validate_meta(data)
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
+
+    rt = get_runtime()
+    settings.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    target = settings.MODELS_DIR / file
+    temp = target.with_suffix(target.suffix + ".part")
+    temp.write_bytes(data)
+    os.replace(temp, target)
+    try:
+        rt.store.put_model(file, data)
+    except Exception as exc:  # noqa: BLE001 - the running model still works
+        print(f"[model] could not store {file} in MongoDB: {exc}", flush=True)
+
+    reloaded = None
+    if all((settings.MODELS_DIR / name).exists() for name in settings.MODEL_FILES):
+        reloaded = rt.reload_model()
+    return {
+        "ok": True if reloaded is None or reloaded else False,
+        "file": file,
+        "bytes": len(data),
+        "reloaded": reloaded,
+        "model": rt.predictor.info(),
+        "storage": rt.store.mode,
+    }
+
+
+@app.post("/api/model/reload")
+def reload_model(x_api_key: str | None = Header(default=None)):
+    check_key(x_api_key)
+    rt = get_runtime()
+    ok = rt.reload_model()
+    return {"ok": ok, "error": rt.predictor.error, "model": rt.predictor.info()}
+
+
+# -- phone push registration ---------------------------------------------------
+def _device_token(raw: object) -> str:
+    token = str(raw or "").strip()
+    if len(token) < 20 or len(token) > 4096 or any(ch.isspace() for ch in token):
+        raise HTTPException(status_code=400, detail="bad or empty push token")
+    return token
+
+
+@app.post("/api/push/register")
+async def push_register(request: Request):
+    """The Android app saves its FCM token here after startup."""
+    try:
+        body = await request.json()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"bad JSON: {exc}") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object")
+    token = _device_token(body.get("token"))
+    cow = str(body.get("cow_id") or settings.COW_ID).strip() or settings.COW_ID
+    rt = get_runtime()
+    rt.store.register_device(
+        token=token,
+        platform=str(body.get("platform") or "android")[:20],
+        cow_id=cow,
+        device_id=str(body.get("device_id") or "")[:60],
+        app_version=str(body.get("app_version") or "")[:30],
+    )
+    return {"ok": True, "registered": True, "cow_id": cow,
+            "devices": rt.store.device_count(cow),
+            "push_configured": bool(getattr(rt, "push", None) and rt.push.sender.configured)}
+
+
+@app.post("/api/push/unregister")
+async def push_unregister(request: Request):
+    try:
+        body = await request.json()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"bad JSON: {exc}") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object")
+    token = _device_token(body.get("token"))
+    rt = get_runtime()
+    removed = rt.store.remove_device_token(token)
+    return {"ok": True, "removed": removed}
+
+
+@app.get("/api/push/status")
+def push_status(cow_id: str | None = None):
+    rt = get_runtime()
+    cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
+    sender = getattr(getattr(rt, "push", None), "sender", None)
+    return {"ok": True, "cow_id": cow,
+            "configured": bool(sender and sender.configured),
+            "devices": rt.store.device_count(cow),
+            "types": list(push.ALERT_TYPES)}
+
+
+# -- what the phone app reads --------------------------------------------------
+@app.get("/api/state")
+def state(cow_id: str | None = None):
+    rt = get_runtime()
+    cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
+    now = _utcnow()
+    pipeline = rt.pipeline_for(cow)
+    device = pipeline.device_state()
+    today = now.date().isoformat()
+    row = rt.store.daily_for(cow, today) or {}
+    labels = row.get("labels") or {}
+    total = int(row.get("total") or 0)
+    today_block = {
+        "date": today,
+        "total": total,
+        "seconds": total * WINDOW_SECONDS,
+        "labels": {
+            label: {
+                "decisions": int(labels.get(label, 0) or 0),
+                "seconds": int(labels.get(label, 0) or 0) * WINDOW_SECONDS,
+                "share": round(float(labels.get(label, 0) or 0) / total, 4) if total else 0.0,
+            }
+            for label in settings.BEHAVIORS
+        },
+    }
+    current = pipeline.last_decision
+    if current is None:
+        current = rt.store.last_decision(cow)
+    alerts = [a for a in rt.store.alerts(cow, limit=10) if a.get("status") == "open"]
+    return {
+        "ok": True,
+        "cow_id": cow,
+        "now": now.isoformat(timespec="seconds"),
+        "device": device,
+        "current": current,
+        "today": today_block,
+        "model": rt.predictor.info(),
+        "storage": {"mode": rt.store.mode, "error": rt.store.error},
+        "alerts": alerts,
+        "window_seconds": WINDOW_SECONDS,
+    }
+
+
+@app.get("/api/decisions")
+def decisions(cow_id: str | None = None,
+              hours: float = Query(24.0, ge=0.1, le=24 * 60),
+              limit: int = Query(50, ge=1, le=1000)):
+    rt = get_runtime()
+    cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
+    since = _iso(_utcnow() - dt.timedelta(hours=hours))
+    return {"ok": True, "cow_id": cow, "since": since,
+            "decisions": rt.store.decisions(cow, since=since, limit=limit)}
+
+
+@app.get("/api/timeline")
+def timeline(cow_id: str | None = None,
+             hours: int = Query(24, ge=1, le=24 * 21)):
+    rt = get_runtime()
+    cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
+    now = _utcnow()
+    base = insights.compute_baseline(rt.store, cow, now.date())
+    rows = insights.hourly_metrics(rt.store, cow, base, now, hours=hours)
+    return {"ok": True, "cow_id": cow, "hours": hours,
+            "now": now.isoformat(timespec="seconds"), "rows": rows}
+
+
+@app.get("/api/days")
+def days(cow_id: str | None = None,
+         days: int = Query(14, ge=1, le=60)):
+    """Daily rows for comparisons: today, yesterday, averages, baseline."""
+    rt = get_runtime()
+    cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
+    now = _utcnow()
+    today = now.date()
+    start = today - dt.timedelta(days=days)
+    rows = rt.store.daily_rows(cow, start.isoformat(), (today + dt.timedelta(days=1)).isoformat())
+    base = insights.compute_baseline(rt.store, cow, today)
+    out = []
+    for row in rows:
+        shares = insights.daily_shares(row)
+        total = int(row.get("total") or 0)
+        labels = row.get("labels") or {}
+        out.append({
+            "date": row["date"],
+            "total": total,
+            "seconds": total * WINDOW_SECONDS,
+            "labels": {label: int(labels.get(label, 0) or 0) for label in settings.BEHAVIORS},
+            "shares": shares,
+            "complete": row["date"] < today.isoformat(),
+        })
+    return {"ok": True, "cow_id": cow, "now": _iso(now), "today": today.isoformat(),
+            "baseline": base, "days": out}
+
+
+@app.get("/api/insights")
+def insight_summary(cow_id: str | None = None):
+    rt = get_runtime()
+    cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
+    rt.evaluate_if_due(cow)
+    return {"ok": True, **insights.summary(rt.store, cow)}
+
+
+@app.get("/api/health")
+def health():
+    rt = get_runtime()
+    return {
+        "ok": True,
+        "service": "cowcollar-renderhub",
+        "storage": rt.store.mode,
+        "storage_error": rt.store.error,
+        "model_ready": rt.predictor.ready,
+        "model_error": rt.predictor.error,
+        "model": rt.predictor.info(),
+        "cow_id": settings.COW_ID,
+        "window_samples": settings.WINDOW_SAMPLES,
+        "sample_rate_hz": settings.SAMPLE_RATE_HZ,
+        "api_key_set": bool(settings.API_KEY),
+    }
+
+
+# -- phone page (PWA) ----------------------------------------------------------
+STATIC_ROUTES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+    "/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
+    "/icon.svg": ("icon.svg", "image/svg+xml"),
+}
+
+
+def _make_static(filename: str, media_type: str):
+    def serve():
+        path = settings.WEB_DIR / filename
+        if not path.exists():
+            raise HTTPException(status_code=404, detail=f"missing {filename}")
+        return FileResponse(path, media_type=media_type)
+
+    return serve
+
+
+for _route, (_filename, _media) in STATIC_ROUTES.items():
+    app.get(_route, include_in_schema=False)(_make_static(_filename, _media))
+
+
+@app.exception_handler(HTTPException)
+async def http_error(_: Request, exc: HTTPException):
+    return JSONResponse(status_code=exc.status_code,
+                        content={"ok": False, "error": exc.detail})

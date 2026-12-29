@@ -1,0 +1,15 @@
+# Web service
+fastapi==0.163.0
+uvicorn==0.54.0
+pymongo==4.20.0
+dnspython>=2.6.0
+
+# Push notifications (Firebase Cloud Messaging HTTP v1)
+google-auth==2.35.0
+requests==2.32.3
+
+# Model runtime (same versions as the laptop that trained the model)
+numpy==2.2.6
+scipy==1.13.1
+joblib==1.6.0
+scikit-learn==1.4.2

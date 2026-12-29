@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1220">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="CowCollar">
+  <title>CowCollar</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand">
+      <div class="logo">C</div>
+      <div>
+        <div class="cow" id="cowName">CowCollar</div>
+        <div class="sub" id="updated">connecting...</div>
+      </div>
+    </div>
+    <div class="live" id="livePill"><span class="dot" id="liveDot"></span><span id="liveText">Offline</span></div>
+  </header>
+
+  <main>
+    <!-- TODAY -->
+    <section class="page" id="page-today">
+      <div class="hero card">
+        <div class="ring" id="ring">
+          <div class="ring-in">
+            <div class="ring-label" id="curBehavior">--</div>
+            <div class="ring-sub" id="curConf">waiting for data</div>
+          </div>
+        </div>
+        <div class="hero-meta">
+          <div class="chips">
+            <span class="chip" id="postureChip">Posture --</span>
+            <span class="chip soft" id="rawChip"></span>
+          </div>
+          <div class="hero-note" id="heroNote">Waiting for the first 13 s window.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Today</h2><span class="muted" id="todayTotal">0 min</span></div>
+        <div class="bars" id="todayList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Health signals</h2><span class="muted" id="baselineNote">--</span></div>
+        <div class="tiles" id="insightTiles"></div>
+        <div class="hint" id="baselineHint"></div>
+      </div>
+    </section>
+
+    <!-- TIMELINE -->
+    <section class="page hidden" id="page-timeline">
+      <div class="card">
+        <div class="card-head"><h2>Last 24 hours</h2><span class="muted">by hour</span></div>
+        <div class="strip" id="strip"></div>
+        <div class="axis"><span>-24h</span><span>-18h</span><span>-12h</span><span>-6h</span><span>now</span></div>
+        <div class="legend" id="legend"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Recent decisions</h2><span class="muted">newest first</span></div>
+        <div class="list" id="recentList"></div>
+      </div>
+    </section>
+
+    <!-- ALERTS -->
+    <section class="page hidden" id="page-alerts">
+      <div class="card">
+        <div class="card-head"><h2>Alerts</h2><span class="muted" id="alertCount"></span></div>
+        <div class="list" id="alertList"></div>
+      </div>
+    </section>
+
+    <!-- DEVICE -->
+    <section class="page hidden" id="page-device">
+      <div class="card">
+        <div class="card-head"><h2>Collar</h2><span class="muted" id="storageMode"></span></div>
+        <div class="kv" id="deviceInfo"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Model</h2></div>
+        <div class="kv" id="modelInfo"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabs">
+    <button class="tab active" data-page="today">Today</button>
+    <button class="tab" data-page="timeline">Timeline</button>
+    <button class="tab" data-page="alerts">Alerts<span id="alertBadge" class="badge hidden">0</span></button>
+    <button class="tab" data-page="device">Device</button>
+  </nav>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

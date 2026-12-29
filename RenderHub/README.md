@@ -1,0 +1,152 @@
+# RenderHub
+
+The cloud half of the cow collar. It runs on Render and does five jobs:
+
+1. Receives collar samples over HTTPS (`POST /api/samples`).
+2. Turns every 325 samples (13 s at 25 Hz) into one decision with the v3 model.
+3. Saves each decision in MongoDB Atlas.
+4. Computes baseline, heat, illness and collar-offline alerts from the stored data.
+5. Serves a phone page (installable web app) that looks like a smart-band app.
+
+`v2` (recorder) and `v3` (training) stay on the PC. Only the trained model is
+sent here, with the `renderupload` shortcut.
+
+## Folders
+
+```
+RenderHub/
+  app/           FastAPI service (features, smoothing, model, windows, store, insights)
+  web/           phone page: index.html, app.js, style.css, manifest, sw.js, icon
+  models/        current model snapshot (refreshed by renderupload)
+  tools/
+    upload_model.py   what renderupload runs
+    simulate.py       replay a v2 recording to test the chain
+  renderupload.bat / renderupload.sh
+  render.yaml    Render Blueprint
+  requirements.txt
+  .env.example
+```
+
+## 1. MongoDB Atlas
+
+1. Create a free M0 cluster (for example AWS Singapore).
+2. Database Access: create a user with a strong password.
+3. Network Access: allow `0.0.0.0/0` (Render free has no fixed IP). The API
+   key and database password protect the data.
+4. Copy the connection string (`mongodb+srv://user:pass@.../cowcollar`).
+
+## 2. Deploy to Render
+
+1. Push this project to GitHub (private repo is fine).
+2. Render: **New > Blueprint**, pick the repo, set Blueprint path
+   `RenderHub/render.yaml`.
+3. Fill the two secret variables when Render asks:
+   - `MONGODB_URI` = your Atlas connection string
+   - `API_KEY` = any long random string (the collar and renderupload send it)
+4. Deploy. Open `https://<your-service>.onrender.com/api/health`:
+   it must show `"ok": true`, `"storage": "mongodb"`, `"model_ready": true`.
+   The repo snapshot in `RenderHub/models/` is used until the first upload.
+
+Manual service without Blueprint: New > Web Service, root directory `RenderHub`,
+build `pip install -r requirements.txt`, start
+`uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
+
+## 3. Upload the current model: `renderupload`
+
+1. Copy `RenderHub/.env.example` to `RenderHub/.env` and fill:
+   ```
+   RENDER_URL=https://<your-service>.onrender.com
+   API_KEY=<same key as on Render>
+   ```
+2. Train in `CowCollar_v3` as usual (`Train Model.bat`).
+3. Run `renderupload.bat` (double-click, or type it in a terminal inside
+   `RenderHub`). On macOS/Linux: `sh renderupload.sh`.
+
+What it does: copies `behavior_model.joblib`, `posture_model.joblib` and
+`model_meta.json` from `CowCollar_v3/models` into `RenderHub/models`, then
+POSTs them to `/api/model/upload`. The server checks the metadata, stores the
+files in MongoDB GridFS, reloads the model at once, and prints the new accuracy.
+No redeploy and no restart. A restart later loads the same model from MongoDB.
+
+If the free service was asleep, the first request can time out. Open the URL in
+a browser, wait ~30 s, then run `renderupload` again.
+
+## 4. Send collar data
+
+The collar must POST sample batches to:
+
+```
+POST https://<your-service>.onrender.com/api/samples
+X-API-Key: <API_KEY>
+X-Cow-Id: cow-001
+X-Device-Id: collar-01
+Content-Type: text/csv
+
+811,1705419186,0.8604,0.2205,0.2612,0.21,-3.83,-6.06,48.54
+812,1705459186,0.9639,0.2844,0.4199,-0.20,-4.12,2.50,48.57
+```
+
+Same line the collar prints over TCP: `seq,t_us,ax,ay,az,gx,gy,gz,temp`.
+JSON is accepted too:
+`{"cow_id":"cow-001","samples":[[seq,t_us,ax,ay,az,gx,gy,gz,temp], ...]}`.
+
+`firmware/CowCollar_Batch` does this. It logs samples to its own flash and
+POSTs the files to `/api/samples` when the flash is nearly full (see
+`firmware/README.md`). `firmware/CowCollar_WiFi` is still the TCP server on
+port 5000 for recording with v2 at home.
+
+The server back-dates a decision by `t_us`, so a batch that arrives hours
+after it was recorded is saved at its real time in MongoDB.
+
+Note: while the collar only logs on flash, it sends nothing for up to ~20
+minutes. The phone shows the collar as offline during that time, and the
+collar-offline alert (2 h) may open if the gap is longer.
+
+Test without the collar (local server first):
+
+```
+cd RenderHub
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+python tools/simulate.py ../CowCollar_v2/data/RUMINATING/a10_RUMINATING.csv --speed 0
+```
+
+## 5. Phone app
+
+Open `https://<your-service>.onrender.com` on the phone:
+
+- Android Chrome: menu > **Add to Home screen / Install app**.
+- iPhone Safari: Share > **Add to Home Screen**.
+
+It then opens full screen like an app. Four tabs: **Today** (current behaviour
+ring, today's time per behaviour, health signals), **Timeline** (24 h strip and
+recent decisions), **Alerts**, **Device** (collar link, sample rate, model info).
+
+## Android app
+
+Native app in `CowCollarAndroid/` (Kotlin + Compose). Install the APK from
+`CowCollarAndroid/app/build/outputs/apk/debug/app-debug.apk` and enter the
+RenderHub URL on the first screen. See `CowCollarAndroid/README.md`.
+
+## API
+
+| Method | Path | Use |
+|---|---|---|
+| POST | `/api/samples` | collar sends samples (needs `X-API-Key`) |
+| POST | `/api/model/upload?file=...` | renderupload sends a model file (needs `X-API-Key`) |
+| POST | `/api/model/reload` | reload model from disk/MongoDB (needs `X-API-Key`) |
+| GET | `/api/state` | current behaviour, today counts, device state |
+| GET | `/api/decisions?hours=24&limit=50` | decision history |
+| GET | `/api/timeline?hours=24` | one row per hour (UTC) |
+| GET | `/api/insights` | baseline, today indices, alerts |
+| GET | `/api/days?days=14` | daily history with shares for comparisons (Android app) |
+| GET | `/api/health` | service status, model status, storage mode |
+
+## Good to know
+
+- Free Render sleeps after ~15 min without traffic. The next request wakes it
+  and can take 30-60 s. Use the collar retry logic, or a paid always-on plan.
+- No `MONGODB_URI` = memory storage, for local tests only. Data is lost on stop.
+- The model is "partial" until DRINKING, WALKING and OTHER recordings exist.
+  Train in v3, then run `renderupload` again.
+- `RUNTIME` folder (`/tmp/cowcollar_renderhub` on Render) holds copies of the
+  model files during a run. MongoDB GridFS is the durable copy.
