@@ -139,3 +139,31 @@ def test_compare_endpoint_returns_daywise_and_profiles(monkeypatch):
     assert "three_hour" in insight
     assert len(insight["three_hour"]["blocks"]) == 8
     assert insight["today"] == today.isoformat()
+
+
+def test_baseline_alert_opens_and_closes():
+    store = make_history()
+    today = tk.local_date()
+    # Today blocks 0 and 1: eating only 5% instead of the normal 20%.
+    for block in (0, 1):
+        fill_block(store, today, block, 100,
+                   {"WALKING": 40, "RUMINATING": 30, "EATING": 5})
+    now = dt.datetime(today.year, today.month, today.day, 6, 0, 0,
+                      tzinfo=dt.timezone.utc) - tk.offset_delta()
+    base = insights.compute_baseline(store, COW, today)
+    events = insights.evaluate(store, COW, base, now)
+    opened = [e for e in events if e["type"] == "baseline"]
+    assert len(opened) == 1
+    assert opened[0]["action"] == "open"
+    assert opened[0]["severity"] == "high"  # eating is 25% of normal
+    assert "Baseline change" in opened[0]["message"]
+    assert store.is_open(COW, "baseline") is True
+
+    # Block 2 is normal, so the alert closes.
+    fill_block(store, today, 2, 100,
+               {"WALKING": 30, "RUMINATING": 30, "EATING": 20})
+    later = now + dt.timedelta(hours=3)
+    events = insights.evaluate(store, COW, base, later)
+    closed = [e for e in events if e["type"] == "baseline"]
+    assert closed and closed[0]["action"] == "close"
+    assert store.is_open(COW, "baseline") is False

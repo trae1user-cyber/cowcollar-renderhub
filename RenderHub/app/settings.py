@@ -124,6 +124,12 @@ HYSTERESIS_HOURS = 2
 
 MIN_DECISIONS_PER_HOUR = 40
 
+# -- baseline-change alert (3-hour block vs past clean days) -----------------
+#: Eating or rumination index below this in a finished 3-hour block is "low".
+BASELINE_ALERT_LOW_INDEX = float(get("BASELINE_ALERT_LOW_INDEX", "65"))
+#: This many finished blocks in a row must be low before the alert opens.
+BASELINE_ALERT_BLOCKS = int(get("BASELINE_ALERT_BLOCKS", "2"))
+
 # -- local time (days and 3-hour blocks) --------------------------------------
 #: India Standard Time (+05:30). Change with LOCAL_UTC_OFFSET_MINUTES on Render.
 LOCAL_UTC_OFFSET_MINUTES = int(get("LOCAL_UTC_OFFSET_MINUTES", "330"))

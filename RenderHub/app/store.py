@@ -378,9 +378,13 @@ class Store:
     def alerts(self, cow_id: str, limit: int = 20) -> list[dict]:
         limit = max(1, min(int(limit), 100))
         if self.db is not None:
-            cursor = self.db.alerts.find({"cow_id": cow_id}, {"_id": 0}) \
+            cursor = self.db.alerts.find({"cow_id": cow_id}) \
                 .sort("opened_at", -1).limit(limit)
-            return list(cursor)
+            rows = []
+            for row in cursor:
+                row["id"] = str(row.pop("_id"))
+                rows.append(row)
+            return rows
         rows = [dict(a) for a in self._alerts if a["cow_id"] == cow_id]
         return list(reversed(rows[-limit:]))
 

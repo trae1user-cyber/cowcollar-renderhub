@@ -5,7 +5,7 @@ The cloud half of the cow collar. It runs on Render and does five jobs:
 1. Receives collar samples over HTTPS (`POST /api/samples`).
 2. Turns every 325 samples (13 s at 25 Hz) into one decision with the v3 model.
 3. Saves each decision in MongoDB Atlas.
-4. Computes baseline, heat, illness and collar-offline alerts from the stored data.
+4. Computes baseline, heat, illness, collar-offline and baseline-change alerts from the stored data.
 5. Serves a phone page (installable web app) that looks like a smart-band app.
 
 `v2` (recorder) and `v3` (training) stay on the PC. Only the trained model is
@@ -156,6 +156,39 @@ All comparison work is done on Render and read by the app from `/api/compare`:
 Days and blocks use farm local time (`LOCAL_UTC_OFFSET_MINUTES`, default
 `330` = India +05:30). Change that value on Render if the farm is elsewhere.
 
+## Baseline-change alerts
+
+Besides the heat, illness and collar-offline rules, RenderHub opens a
+`baseline` alert when eating or rumination is below 65% of normal in 2 finished
+3-hour blocks in a row. Normal means the same clock block on this cow's clean
+days. The alert needs the daily baseline (7 clean days) and block baselines
+(3 days per block). It closes when the latest finished block is back to normal
+(90% or more). Change `BASELINE_ALERT_LOW_INDEX` and `BASELINE_ALERT_BLOCKS` on
+Render if needed.
+
+Open alerts go to the phone in two ways:
+- Firebase push (FCM) to registered devices when `FCM_SERVICE_ACCOUNT_JSON` is
+  set on Render. `/api/push/status` shows `configured`, device count and alert
+  types.
+- The Android app also shows a phone notification for each new open alert it
+  sees on `/api/state`. This works without Firebase while the app is running.
+
+## Keep the Render service awake
+
+Free Render sleeps after ~15 minutes without traffic, and the first request
+then takes 30-60 s. `.github/workflows/keepalive.yml` in the repo root pings
+`/api/health` every 10 minutes with GitHub Actions, so the service stays warm.
+Run it once by hand from the GitHub **Actions** tab (workflow **Keep RenderHub
+awake** > Run workflow) to check it works.
+
+Notes:
+- GitHub pauses scheduled workflows after 60 days without repo activity. Push a
+  commit or use another uptime ping if the service sleeps again.
+- One always-on free service uses about 744 of the 750 free instance hours per
+  month. Check other free services in the same workspace.
+- The Android app retries once and waits up to 60 s on each request, so a cold
+  start still loads.
+
 ## Data management in MongoDB
 
 Database `cowcollar` has these collections:
@@ -195,8 +228,9 @@ collections are rebuilt once. Change retention with `DATA_RETENTION_DAYS`,
 
 ## Good to know
 
-- Free Render sleeps after ~15 min without traffic. The next request wakes it
-  and can take 30-60 s. Use the collar retry logic, or a paid always-on plan.
+- Free Render sleeps after ~15 min without traffic. The keep-alive workflow
+  pings it every 10 minutes; the Android app also retries on a cold start. The
+  collar should still retry, or use a paid always-on plan.
 - No `MONGODB_URI` = memory storage, for local tests only. Data is lost on stop.
 - The model is "partial" until DRINKING, WALKING and OTHER recordings exist.
   Train in v3, then run `renderupload` again.

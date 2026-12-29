@@ -21,12 +21,13 @@ import urllib.request
 
 from . import settings
 
-#: The three alert types that wake the stockman's phone.
-ALERT_TYPES = ("heat", "illness", "offline")
+#: The alert types that wake the stockman's phone.
+ALERT_TYPES = ("heat", "illness", "offline", "baseline")
 TITLES = {
     "heat": "Heat alert",
     "illness": "Illness alert",
     "offline": "Collar offline",
+    "baseline": "Baseline alert",
 }
 CHANNEL_ID = "collar_alerts"
 FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"

@@ -7,6 +7,8 @@ from the database directly:
 * heat     = activity above 140 for 4 h with rumination below 85 in 2 of them;
 * illness  = activity below 65 AND rumination below 70 for 6 h;
 * offline  = no decision for 2 h;
+* baseline = eating or rumination below 65% of normal in 2 finished 3-hour
+  blocks in a row (same clock block on past clean days);
 * alerts close again after 2 normal hours.
 
 All timestamps are ISO strings in UTC. The hour key is the first 13 characters
@@ -563,6 +565,67 @@ def evaluate(store, cow_id: str, base: dict,
             store.close_alert(cow_id, "offline", at)
             events.append({"action": "close", "type": "offline",
                            "message": "Predictions are arriving again.", "at": at})
+
+    # -- baseline change (3-hour block vs same block on past clean days) ----
+    if base.get("sufficient"):
+        three = block_comparison(store, cow_id, now, base)
+        completed = [
+            item for item in three.get("blocks") or []
+            if item.get("phase") == "complete"
+            and int(item.get("decisions") or 0) >= settings.MIN_BLOCK_DECISIONS
+            and (item.get("baseline") or {}).get("ready")
+        ]
+
+        def low_vs_normal(item: dict) -> bool:
+            indices = item.get("indices") or {}
+            eating = indices.get("eating")
+            rumination = indices.get("rumination")
+            return ((eating is not None
+                     and eating < settings.BASELINE_ALERT_LOW_INDEX)
+                    or (rumination is not None
+                        and rumination < settings.BASELINE_ALERT_LOW_INDEX))
+
+        tail: list[dict] = []
+        expected: int | None = None
+        for item in reversed(completed):
+            if not low_vs_normal(item):
+                break
+            if expected is not None and item["block"] != expected:
+                break
+            tail.insert(0, item)
+            expected = item["block"] - 1
+
+        if (len(tail) >= settings.BASELINE_ALERT_BLOCKS
+                and not store.is_open(cow_id, "baseline")):
+            eating_low = min((item["indices"]["eating"] for item in tail
+                              if item["indices"].get("eating") is not None),
+                             default=100.0)
+            rum_low = min((item["indices"]["rumination"] for item in tail
+                           if item["indices"].get("rumination") is not None),
+                          default=100.0)
+            worst = min(eating_low, rum_low)
+            severity = "high" if worst < 50 else "medium"
+            labels = ", ".join(item["label"] for item in tail)
+            message = (f"Baseline change: eating {eating_low:.0f}% and rumination "
+                       f"{rum_low:.0f}% of normal for {len(tail)} blocks "
+                       f"({labels}). Check the cow.")
+            alert_id = store.open_alert(cow_id, "baseline", severity, message, at)
+            events.append({"action": "open", "type": "baseline",
+                           "severity": severity, "message": message,
+                           "at": at, "id": alert_id})
+
+        if store.is_open(cow_id, "baseline") and completed:
+            latest = completed[-1]
+            indices = latest.get("indices") or {}
+            eating = indices.get("eating")
+            rumination = indices.get("rumination")
+            if ((eating is None or eating >= settings.NORMAL_LOW)
+                    and (rumination is None
+                         or rumination >= settings.NORMAL_LOW)):
+                store.close_alert(cow_id, "baseline", at)
+                events.append({"action": "close", "type": "baseline",
+                               "message": "Eating and rumination back to normal "
+                                          "for this time of day.", "at": at})
     return events
 
 

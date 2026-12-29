@@ -1,0 +1,21 @@
+# Ping RenderHub every 10 minutes so the free Render service does not sleep.
+# GitHub Actions cron can run a few minutes late; that is fine, Render sleeps
+# after about 15 minutes.
+#
+# Note: GitHub pauses scheduled workflows after 60 days without repo activity.
+# If the service starts sleeping again, push a commit or use an external ping.
+
+name: Keep RenderHub awake
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping health endpoint
+        run: curl -fsS --max-time 100 https://cowcollar-renderhub.onrender.com/api/health

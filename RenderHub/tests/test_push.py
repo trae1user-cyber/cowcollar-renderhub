@@ -112,7 +112,7 @@ def test_status_and_unregister(monkeypatch):
     status = client.get("/api/push/status", params={"cow_id": COW}).json()
     assert status["configured"] is True
     assert status["devices"] == 2
-    assert status["types"] == ["heat", "illness", "offline"]
+    assert status["types"] == ["heat", "illness", "offline", "baseline"]
 
     removed = client.post("/api/push/unregister", json={"token": TOKEN_A})
     assert removed.json() == {"ok": True, "removed": True}
@@ -148,6 +148,11 @@ def test_only_opened_heat_illness_and_offline_alerts_make_a_note():
     offline = push.notification_for(COW, {"action": "open", "type": "offline"})
     assert offline["title"].startswith("Collar offline")
     assert offline["body"] == "Collar offline"
+
+    baseline = push.notification_for(COW, {"action": "open", "type": "baseline",
+                                           "severity": "medium", "message": "Eating low"})
+    assert baseline["title"] == "Baseline alert - cow-001"
+    assert baseline["body"] == "Eating low"
 
     assert push.notification_for(COW, {"action": "close", "type": "heat"}) is None
     assert push.notification_for(COW, {"action": "open", "type": "other"}) is None
