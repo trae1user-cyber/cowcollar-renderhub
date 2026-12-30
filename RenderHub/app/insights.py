@@ -520,8 +520,8 @@ def evaluate(store, cow_id: str, base: dict,
 
     # -- collar quiet -------------------------------------------------------
     last = store.last_decision(cow_id)
-    total = store.decision_count(cow_id)
-    if total >= settings.OFFLINE_MIN_HISTORY and not store.is_open(cow_id, "offline"):
+    enough_history = store.has_decisions_at_least(cow_id, settings.OFFLINE_MIN_HISTORY)
+    if enough_history and not store.is_open(cow_id, "offline"):
         moment = _parse(last["at"]) if last else None
         quiet = (now - moment) if moment else dt.timedelta(days=99)
         if quiet >= dt.timedelta(hours=settings.OFFLINE_HOURS):

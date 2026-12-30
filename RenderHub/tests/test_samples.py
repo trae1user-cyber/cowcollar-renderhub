@@ -106,3 +106,27 @@ def test_dashboard_returns_all_slow_screens_in_one_call(monkeypatch):
     again = client.get("/api/dashboard")
     assert again.status_code == 200
     assert again.json()["compare"]["today"] == body["compare"]["today"]
+
+
+def test_resent_chunk_is_ignored_and_not_stored_twice(monkeypatch):
+    monkeypatch.setattr(settings, "API_KEY", "test-key")
+    monkeypatch.setattr(main, "runtime", make_runtime())
+    client = TestClient(main.app)
+
+    end = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    end_us = int(end.timestamp() * 1_000_000)
+    lines = [f"{i},{end_us - (settings.WINDOW_SAMPLES - 1 - i) * 40_000},0,0,1,0,0,0,30"
+             for i in range(settings.WINDOW_SAMPLES)]
+    body = "\n".join(lines) + "\n"
+    headers = {"Content-Type": "text/csv", "X-API-Key": "test-key",
+               "X-Cow-Id": COW, "X-Device-Id": "collar-01"}
+
+    first = client.post("/api/samples", content=body, headers=headers).json()
+    assert first["windows"] == 1
+    assert first["device"]["total"] == settings.WINDOW_SAMPLES
+
+    # The same file arrives again (for example: 200 answer was lost).
+    second = client.post("/api/samples", content=body, headers=headers).json()
+    assert second["windows"] == 0
+    assert second["device"]["total"] == settings.WINDOW_SAMPLES
+    assert second["device"]["gaps"] == 0

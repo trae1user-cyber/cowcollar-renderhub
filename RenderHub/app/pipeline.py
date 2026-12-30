@@ -83,19 +83,24 @@ class CowPipeline:
             self._anchor_t_ms = float(rows[-1][1] if end_t_ms is None else end_t_ms)
             self._anchor_wall = _now()
             for seq, t_ms, vector in rows:
-                now_mono = monotonic()
-                self._arrivals.append(now_mono)
-                while self._arrivals and now_mono - self._arrivals[0] > 5.0:
-                    self._arrivals.popleft()
-                self.last_seen = _now()
-                self.total += 1
-
                 if self._last_seq is not None:
                     delta = (seq - self._last_seq) % MODULUS
                     if delta == 0:
                         continue
                     if delta < MODULUS // 2:
                         self.gaps += delta - 1
+                    elif t_ms <= (self._last_t_ms or 0) + 1000.0:
+                        # Old chunk sent again after a lost 200 answer. Ignore
+                        # it, so duplicate rows never enter a window.
+                        self.discarded += 1
+                        continue
+
+                now_mono = monotonic()
+                self._arrivals.append(now_mono)
+                while self._arrivals and now_mono - self._arrivals[0] > 5.0:
+                    self._arrivals.popleft()
+                self.last_seen = _now()
+                self.total += 1
                 self._last_seq = seq
 
                 if self._last_t_ms is not None:

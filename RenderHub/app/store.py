@@ -25,7 +25,7 @@ import uuid
 from io import BytesIO
 from typing import Any
 
-from pymongo import UpdateOne
+from pymongo import InsertOne, UpdateOne
 from pymongo.errors import PyMongoError
 
 from . import settings, timekeys as tk
@@ -63,7 +63,9 @@ class Store:
                 from pymongo import MongoClient
 
                 client = MongoClient(self.uri, serverSelectionTimeoutMS=5000,
-                                     connectTimeoutMS=5000, socketTimeoutMS=15000)
+                                     connectTimeoutMS=5000, socketTimeoutMS=15000,
+                                     maxPoolSize=20, retryWrites=True,
+                                     appname="CowCollarRenderHub")
                 client.admin.command("ping")
                 self.client = client
                 self.db = client[self.db_name]
@@ -131,19 +133,23 @@ class Store:
             doc["expire_at"] = now + dt.timedelta(days=settings.DATA_RETENTION_DAYS)
 
         if self.db is not None:
-            self.db.decisions.insert_one(doc)
             inc = self._inc_fields(doc)
-            self.db.daily.update_one(
-                {"_id": f"{doc['cow_id']}|{day}"},
-                {"$setOnInsert": {"cow_id": doc["cow_id"], "date": day},
-                 "$inc": inc},
-                upsert=True)
-            self.db.blocks.update_one(
-                {"_id": f"{doc['cow_id']}|{day}|{block}"},
-                {"$setOnInsert": {"cow_id": doc["cow_id"], "date": day,
-                                  "block": block},
-                 "$inc": inc},
-                upsert=True)
+            # One round trip: save the decision and bump the daily and 3-hour
+            # summaries together.
+            self.db.decisions.bulk_write([
+                InsertOne(doc),
+                UpdateOne(
+                    {"_id": f"{doc['cow_id']}|{day}"},
+                    {"$setOnInsert": {"cow_id": doc["cow_id"], "date": day},
+                     "$inc": inc},
+                    upsert=True),
+                UpdateOne(
+                    {"_id": f"{doc['cow_id']}|{day}|{block}"},
+                    {"$setOnInsert": {"cow_id": doc["cow_id"], "date": day,
+                                      "block": block},
+                     "$inc": inc},
+                    upsert=True),
+            ], ordered=False)
             return
 
         self._decisions.append(doc)
@@ -174,6 +180,14 @@ class Store:
         if self.db is not None:
             return int(self.db.decisions.count_documents({"cow_id": cow_id}))
         return sum(1 for d in self._decisions if d["cow_id"] == cow_id)
+
+    def has_decisions_at_least(self, cow_id: str, count: int) -> bool:
+        """Cheap check for alerts: stop reading as soon as `count` rows exist."""
+        count = max(1, int(count))
+        if self.db is not None:
+            rows = self.db.decisions.find({"cow_id": cow_id}, {"_id": 1}).limit(count)
+            return len(list(rows)) >= count
+        return sum(1 for d in self._decisions if d["cow_id"] == cow_id) >= count
 
     def hourly(self, cow_id: str, since: str, until: str) -> list[dict]:
         """Counts per UTC hour, between two ISO timestamps."""
@@ -456,7 +470,9 @@ class Store:
         }
         if self.db is not None:
             try:
-                out["decisions"] = int(self.db.decisions.count_documents({}))
+                # decisions is the big collection: metadata estimate is O(1)
+                # instead of a full count scan on every /api/health.
+                out["decisions"] = int(self.db.decisions.estimated_document_count())
                 out["daily"] = int(self.db.daily.count_documents({}))
                 out["blocks"] = int(self.db.blocks.count_documents({}))
                 out["alerts"] = int(self.db.alerts.count_documents({}))
