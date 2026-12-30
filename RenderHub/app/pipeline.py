@@ -50,7 +50,21 @@ class CowPipeline:
         self.last_seen: dt.datetime | None = None
         self.last_decision: dict | None = None
         self.predict_error = ""
+        self.firmware = ""
+        self.rssi: int | None = None
+        self.battery_mv: int | None = None
         self._lock = threading.Lock()
+
+    def note_device(self, firmware: str | None = None, rssi: int | None = None,
+                    battery_mv: int | None = None) -> None:
+        """Info the collar sends next to its samples (firmware, Wi-Fi, battery)."""
+        with self._lock:
+            if firmware:
+                self.firmware = firmware[:40]
+            if rssi is not None:
+                self.rssi = rssi
+            if battery_mv is not None:
+                self.battery_mv = battery_mv
 
     # -- input ----------------------------------------------------------------
     def add_many(self, rows: list[tuple[int, float, list[float]]],
@@ -117,14 +131,26 @@ class CowPipeline:
             self.predict_error = f"{type(exc).__name__}: {exc}"
             return None
         self.predict_error = ""
-        lag_s = 0.0
-        if (self._anchor_t_ms is not None and self._anchor_wall is not None
-                and self._last_t_ms is not None):
-            lag_s = (self._anchor_t_ms - self._last_t_ms) / 1000.0
-            # Guard against a strange clock (reboot inside one batch).
-            if lag_s < 0.0 or lag_s > 7 * 24 * 3600.0:
-                lag_s = 0.0
-        moment = _now() - dt.timedelta(seconds=lag_s)
+        now_wall = _now()
+        moment = None
+        # The cloud collar sends NTP UTC time in t_us (epoch ms after /1000),
+        # so a batch uploaded later still gets its real time.
+        if self._last_t_ms is not None and self._last_t_ms >= 1.0e12:
+            try:
+                real = dt.datetime.fromtimestamp(self._last_t_ms / 1000.0, dt.timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                real = None
+            if real is not None and now_wall - dt.timedelta(days=7) <= real <= now_wall + dt.timedelta(minutes=5):
+                moment = real
+        if moment is None:
+            # Local/home collar sends time since boot: back-date inside this batch.
+            lag_s = 0.0
+            if (self._anchor_t_ms is not None and self._anchor_wall is not None
+                    and self._last_t_ms is not None):
+                lag_s = (self._anchor_t_ms - self._last_t_ms) / 1000.0
+                if lag_s < 0.0 or lag_s > 7 * 24 * 3600.0:
+                    lag_s = 0.0
+            moment = now_wall - dt.timedelta(seconds=lag_s)
         at = moment.isoformat(timespec="seconds")
         start = (moment - dt.timedelta(seconds=settings.WINDOW_SECONDS)).isoformat(timespec="seconds")
         doc = {
@@ -189,4 +215,7 @@ class CowPipeline:
             "have": len(self._rows),
             "need": settings.WINDOW_SAMPLES,
             "predict_error": self.predict_error,
+            "firmware": self.firmware or None,
+            "rssi": self.rssi,
+            "battery_mv": self.battery_mv,
         }

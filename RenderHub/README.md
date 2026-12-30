@@ -92,6 +92,9 @@ POST https://<your-service>.onrender.com/api/samples
 X-API-Key: <API_KEY>
 X-Cow-Id: cow-001
 X-Device-Id: collar-01
+X-Firmware: collar-cloud-1      (optional, Device tab)
+X-Rssi: -61                     (optional, Wi-Fi dBm)
+X-Battery-Mv: 4012              (optional, battery mV)
 Content-Type: text/csv
 
 811,1705419186,0.8604,0.2205,0.2612,0.21,-3.83,-6.06,48.54
@@ -102,13 +105,18 @@ Same line the collar prints over TCP: `seq,t_us,ax,ay,az,gx,gy,gz,temp`.
 JSON is accepted too:
 `{"cow_id":"cow-001","samples":[[seq,t_us,ax,ay,az,gx,gy,gz,temp], ...]}`.
 
-`firmware/CowCollar_Batch` does this. It logs samples to its own flash and
-POSTs the files to `/api/samples` when the flash is nearly full (see
-`firmware/README.md`). `firmware/CowCollar_WiFi` is still the TCP server on
-port 5000 for recording with v2 at home.
+`firmware/CowCollar_Cloud` does this. It uses NTP UTC time, logs samples to its
+own flash, and POSTs them to `/api/samples` every 3 s over HTTPS with the API
+key. If Render is asleep or the network is down, it keeps the files and retries
+(60 s timeout for a cold start). See `firmware/README.md`.
+`firmware/CowCollar_Batch` is the low-power variant that uploads only when
+flash is nearly full; `firmware/CowCollar_WiFi` is still the TCP server on port
+5000 for recording with v2 at home.
 
-The server back-dates a decision by `t_us`, so a batch that arrives hours
-after it was recorded is saved at its real time in MongoDB.
+When `t_us` is real UTC time in microseconds (the cloud sketch uses NTP), the
+server stamps each decision with that time, so a batch that arrives hours after
+it was recorded is saved at its real hour in MongoDB. Firmware, Wi-Fi signal and
+battery from the headers above appear on the Android app Device tab.
 
 Note: while the collar only logs on flash, it sends nothing for up to ~20
 minutes. The phone shows the collar as offline during that time, and the

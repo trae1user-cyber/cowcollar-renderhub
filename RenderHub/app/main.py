@@ -214,11 +214,22 @@ def validate_meta(data: bytes) -> str:
 
 
 # -- collar input --------------------------------------------------------------
+def _header_int(raw: str | None, low: int, high: int) -> int | None:
+    try:
+        value = int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return None
+    return value if low <= value <= high else None
+
+
 @app.post("/api/samples")
 async def post_samples(request: Request,
                        x_api_key: str | None = Header(default=None),
                        x_cow_id: str | None = Header(default=None),
-                       x_device_id: str | None = Header(default=None)):
+                       x_device_id: str | None = Header(default=None),
+                       x_firmware: str | None = Header(default=None),
+                       x_rssi: str | None = Header(default=None),
+                       x_battery_mv: str | None = Header(default=None)):
     check_key(x_api_key)
     body = await request.body()
     if len(body) > 2_000_000:
@@ -230,6 +241,11 @@ async def post_samples(request: Request,
     device = (x_device_id or meta.get("device_id") or settings.DEVICE_ID).strip() or settings.DEVICE_ID
     rt = get_runtime()
     pipeline = rt.pipeline_for(cow, device)
+    pipeline.note_device(
+        firmware=(x_firmware or "").strip() or None,
+        rssi=_header_int(x_rssi, -150, 0),
+        battery_mv=_header_int(x_battery_mv, 0, 6000),
+    )
     # The last row's t_ms anchors the batch time, so stored batches uploaded
     # later get their real time in the database.
     decisions = pipeline.add_many(rows, end_t_ms=rows[-1][1])
