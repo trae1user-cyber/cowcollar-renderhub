@@ -647,11 +647,14 @@ def dashboard(cow_id: str | None = None,
 def device_status(device_id: str, _: None = Depends(require_app)):
     """Collar health: battery, Wi-Fi signal, status and last_seen."""
     rt = get_runtime()
+    doc = rt.store.collar_device(device_id) or {}
     for pipeline in getattr(rt, "pipelines", {}).values():
         if pipeline.device_id == device_id:
-            return {"ok": True, **pipeline.device_state()}
-    doc = rt.store.collar_device(device_id)
-    if doc is None:
+            live = pipeline.device_state()
+            merged = {**doc, **live}
+            merged["status"] = "ONLINE" if live.get("online") else "OFFLINE"
+            return {"ok": True, **merged}
+    if not doc:
         raise HTTPException(status_code=404, detail=f"unknown device {device_id}")
     seen = tk.parse_iso(doc.get("last_seen"))
     online = False
