@@ -20,10 +20,12 @@ import datetime as dt
 import json
 import os
 import shutil
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 from . import insights, push, settings, timekeys as tk
@@ -55,6 +57,7 @@ class Runtime:
         self.pipelines: dict[str, CowPipeline] = {}
         self.push = push.PushNotifier(self.store, push.FcmSender.from_env())
         self._last_eval: dict[str, dt.datetime] = {}
+        self._cache: dict[str, tuple[float, object]] = {}
 
     def _restore_models(self) -> None:
         """Model files: MongoDB GridFS first, repo snapshot as fallback."""
@@ -89,6 +92,7 @@ class Runtime:
         self.predictor.reload()
         for pipeline in self.pipelines.values():
             pipeline.reset_smoother()
+        clear_cache(self)
         return self.predictor.ready
 
     def evaluate_if_due(self, cow_id: str, force: bool = False) -> dict | None:
@@ -112,6 +116,28 @@ class Runtime:
 runtime: Runtime | None = None
 
 
+# -- small response cache -----------------------------------------------------
+# Baseline and 3-hour summaries read several MongoDB collections. The phone
+# polls them often, so keep the answer for a few seconds. New decisions clear
+# the cache at once. Tests use fake runtimes without _cache, so it is skipped.
+def cached(rt, key: str, ttl: float, build):
+    cache = getattr(rt, "_cache", None)
+    if cache is not None:
+        item = cache.get(key)
+        if item is not None and time.monotonic() < item[0]:
+            return item[1]
+    value = build()
+    if cache is not None:
+        cache[key] = (time.monotonic() + ttl, value)
+    return value
+
+
+def clear_cache(rt) -> None:
+    cache = getattr(rt, "_cache", None)
+    if cache is not None:
+        cache.clear()
+
+
 def get_runtime() -> Runtime:
     global runtime
     if runtime is None:
@@ -128,6 +154,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="CowCollar RenderHub", version="1.0", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=700)
 
 
 # -- helpers -------------------------------------------------------------------
@@ -250,6 +277,7 @@ async def post_samples(request: Request,
     # later get their real time in the database.
     decisions = pipeline.add_many(rows, end_t_ms=rows[-1][1])
     if decisions:
+        clear_cache(rt)
         rt.evaluate_if_due(cow)
     return {
         "ok": True,
@@ -428,11 +456,15 @@ def timeline(cow_id: str | None = None,
              hours: int = Query(24, ge=1, le=24 * 21)):
     rt = get_runtime()
     cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
-    now = _utcnow()
-    base = insights.compute_baseline(rt.store, cow, tk.local_date(now))
-    rows = insights.hourly_metrics(rt.store, cow, base, now, hours=hours)
-    return {"ok": True, "cow_id": cow, "hours": hours,
-            "now": now.isoformat(timespec="seconds"), "rows": rows}
+
+    def build():
+        now = _utcnow()
+        base = insights.compute_baseline(rt.store, cow, tk.local_date(now))
+        rows = insights.hourly_metrics(rt.store, cow, base, now, hours=hours)
+        return {"ok": True, "cow_id": cow, "hours": hours,
+                "now": now.isoformat(timespec="seconds"), "rows": rows}
+
+    return cached(rt, f"timeline:{cow}:{hours}", 15.0, build)
 
 
 @app.get("/api/days")
@@ -471,7 +503,8 @@ def compare(cow_id: str | None = None,
     """Day-wise graphs + 3-hour block baseline comparison from Render."""
     rt = get_runtime()
     cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
-    return {"ok": True, **insights.compare(rt.store, cow, days=days)}
+    return cached(rt, f"compare:{cow}:{days}", 30.0,
+                  lambda: {"ok": True, **insights.compare(rt.store, cow, days=days)})
 
 
 @app.get("/api/insights")
@@ -479,7 +512,31 @@ def insight_summary(cow_id: str | None = None):
     rt = get_runtime()
     cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
     rt.evaluate_if_due(cow)
-    return {"ok": True, **insights.summary(rt.store, cow)}
+    return cached(rt, f"insights:{cow}", 10.0,
+                  lambda: {"ok": True, **insights.summary(rt.store, cow)})
+
+
+@app.get("/api/dashboard")
+def dashboard(cow_id: str | None = None,
+              days: int = Query(14, ge=1, le=60)):
+    """Everything the slow app screens need, in one request.
+
+    One HTTPS round trip instead of four makes the phone app much faster on a
+    weak mobile link and on a cold Render start.
+    """
+    rt = get_runtime()
+    cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
+    rt.evaluate_if_due(cow)
+    return {
+        "ok": True,
+        "cow_id": cow,
+        "now": _iso(),
+        "state": state(cow_id=cow),
+        "insights": insight_summary(cow_id=cow),
+        "timeline": timeline(cow_id=cow, hours=24),
+        "decisions": decisions(cow_id=cow, hours=24.0, limit=40),
+        "compare": compare(cow_id=cow, days=days),
+    }
 
 
 @app.get("/api/health")

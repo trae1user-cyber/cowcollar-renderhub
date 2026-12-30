@@ -29,7 +29,8 @@ def make_runtime():
             pipelines[key] = CowPipeline(key, device_id or settings.DEVICE_ID, predictor, store)
         return pipelines[key]
 
-    return SimpleNamespace(store=store, pipelines=pipelines, pipeline_for=pipeline_for,
+    return SimpleNamespace(store=store, pipelines=pipelines, predictor=predictor,
+                           pipeline_for=pipeline_for, _cache={},
                            evaluate_if_due=lambda *a, **k: None)
 
 
@@ -84,3 +85,24 @@ def test_bad_device_headers_are_ignored(monkeypatch):
     assert device["firmware"] is None
     assert device["rssi"] is None
     assert device["battery_mv"] is None
+
+
+def test_dashboard_returns_all_slow_screens_in_one_call(monkeypatch):
+    monkeypatch.setattr(settings, "API_KEY", "test-key")
+    runtime = make_runtime()
+    monkeypatch.setattr(main, "runtime", runtime)
+    client = TestClient(main.app)
+
+    response = client.get("/api/dashboard")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    for key in ("state", "insights", "timeline", "decisions", "compare"):
+        assert key in body, key
+        assert body[key]["ok"] is True
+    assert body["state"]["device"]["device_id"]
+    # The second call is served from the cache (same object kept by the runtime).
+    assert runtime._cache, "dashboard should fill the cache"
+    again = client.get("/api/dashboard")
+    assert again.status_code == 200
+    assert again.json()["compare"]["today"] == body["compare"]["today"]

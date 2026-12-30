@@ -232,6 +232,7 @@ collections are rebuilt once. Change retention with `DATA_RETENTION_DAYS`,
 | GET | `/api/insights` | baseline, today indices, 3-hour blocks, alerts |
 | GET | `/api/days?days=14` | daily history with shares and indices |
 | GET | `/api/compare?days=14` | day-wise graphs, day profiles, 3-hour baseline comparison (Android app) |
+| GET | `/api/dashboard?days=14` | state + insights + timeline + decisions + compare in one request (Android app) |
 | GET | `/api/health` | service status, model status, storage mode, data counts |
 
 ## Good to know
