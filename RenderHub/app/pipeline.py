@@ -1,10 +1,13 @@
 """One cow's live pipeline on the server.
 
-samples arrive in batches -> a gap-free deque -> one 325-sample window ->
-features -> model -> smoother -> one decision saved in the database.
+samples arrive in batches -> a gap-free rolling buffer -> the last 325-sample
+window -> features -> model -> smoother -> one decision saved in the database.
 
-Same rules as CowCollar_v3 live.py, only the window comes from HTTP instead of
-a TCP socket.
+The window is rolling, not chopped into blocks: the collar sends a small batch
+every 2 s, and each batch makes a new decision as soon as 13 s of data exist.
+Overlap is wanted here. It gives a fresh answer every 2 s.
+
+Same feature code, model and smoothing rules as CowCollar_v3 live.py.
 """
 
 from __future__ import annotations
@@ -25,6 +28,14 @@ def _now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
 
+def battery_percent(mv: int | None) -> int | None:
+    """Rough 1-cell Li-ion percent from millivolts (3.3 V = 0, 4.2 V = 100)."""
+    if mv is None or mv <= 0:
+        return None
+    share = (float(mv) - 3300.0) / (4200.0 - 3300.0)
+    return max(0, min(100, int(round(share * 100.0))))
+
+
 class CowPipeline:
     def __init__(self, cow_id: str, device_id: str, predictor, store) -> None:
         self.cow_id = cow_id
@@ -32,7 +43,9 @@ class CowPipeline:
         self.predictor = predictor
         self.store = store
         self.smoother = Smoother()
+        # Rolling window: always the newest WINDOW_SAMPLES samples.
         self._rows: deque[list[float]] = deque(maxlen=settings.WINDOW_SAMPLES)
+        self._new_since_predict = 0
         self._last_t_ms: float | None = None
         self._last_t_us: float | None = None
         self._last_seq: int | None = None
@@ -56,6 +69,7 @@ class CowPipeline:
         self.firmware = ""
         self.rssi: int | None = None
         self.battery_mv: int | None = None
+        self._cow_saved = False
         self._lock = threading.Lock()
 
     def note_device(self, firmware: str | None = None, rssi: int | None = None,
@@ -110,6 +124,7 @@ class CowPipeline:
                     if self._last_t_ms - t_ms > 1000.0:
                         # collar rebooted
                         self._rows.clear()
+                        self._new_since_predict = 0
                         self._sample_t.clear()
                         self.smoother.reset()
                         self.discarded += 1
@@ -117,20 +132,47 @@ class CowPipeline:
                         if self._rows:
                             self.discarded += 1
                         self._rows.clear()
+                        self._new_since_predict = 0
                         self.smoother.reset()
                 self._last_t_ms = t_ms
                 self._sample_t.append(t_ms)
                 while self._sample_t and self._sample_t[0] < t_ms - 5000.0:
                     self._sample_t.popleft()
                 self._rows.append(list(vector))
+                self._new_since_predict += 1
 
-                if len(self._rows) >= settings.WINDOW_SAMPLES:
-                    block = np.array(self._rows, dtype=np.float64)
-                    self._rows.clear()
-                    decision = self._decide(block)
-                    if decision is not None:
-                        made.append(decision)
+            # Rolling window: once 13 s are buffered, decide again after every
+            # PREDICT_EVERY_SAMPLES new samples. One batch -> one decision.
+            if (len(self._rows) >= settings.WINDOW_SAMPLES
+                    and self._new_since_predict >= settings.PREDICT_EVERY_SAMPLES):
+                block = np.array(self._rows, dtype=np.float64)
+                self._new_since_predict = 0
+                decision = self._decide(block)
+                if decision is not None:
+                    made.append(decision)
+
+            self._save_device()
         return made
+
+    def _save_device(self) -> None:
+        """Keep the devices and cows collections up to date (best effort)."""
+        try:
+            if not self._cow_saved and hasattr(self.store, "ensure_cow"):
+                self.store.ensure_cow(self.cow_id, self.device_id)
+                self._cow_saved = True
+            if hasattr(self.store, "upsert_collar_device"):
+                self.store.upsert_collar_device(
+                    device_id=self.device_id,
+                    cow_id=self.cow_id,
+                    battery=battery_percent(self.battery_mv),
+                    battery_mv=self.battery_mv,
+                    wifi_signal=self.rssi,
+                    status="ONLINE",
+                    last_seen=(self.last_seen or _now()).isoformat(timespec="seconds"),
+                    firmware=self.firmware or None,
+                )
+        except Exception as exc:  # noqa: BLE001 - never lose samples for this
+            self.predict_error = f"device save failed: {type(exc).__name__}: {exc}"
 
     def _decide(self, block: np.ndarray) -> dict | None:
         self.windows += 1
@@ -165,14 +207,20 @@ class CowPipeline:
             moment = now_wall - dt.timedelta(seconds=lag_s)
         at = moment.isoformat(timespec="seconds")
         start = (moment - dt.timedelta(seconds=settings.WINDOW_SECONDS)).isoformat(timespec="seconds")
+        model_version = (self.predictor.meta.get("version")
+                         or self.predictor.meta.get("saved_at")
+                         or "unknown")
         doc = {
             "cow_id": self.cow_id,
             "device_id": self.device_id,
             "at": at,
+            "timestamp": at,
             "ts_start": start,
             "ts_end": at,
             "behavior": smoothed.behavior,
+            "behaviour": smoothed.behavior,
             "behavior_conf": round(float(smoothed.behavior_confidence), 4),
+            "confidence": round(float(smoothed.behavior_confidence), 4),
             "posture": smoothed.posture,
             "posture_conf": round(float(smoothed.posture_confidence), 4),
             "behavior_probabilities": {k: round(float(v), 4)
@@ -184,6 +232,7 @@ class CowPipeline:
             "changed": bool(smoothed.changed),
             "inconsistent": bool(smoothed.inconsistent),
             "window_seconds": settings.WINDOW_SECONDS,
+            "model_version": model_version,
             "model_saved_at": self.predictor.meta.get("saved_at"),
         }
         try:
@@ -211,7 +260,7 @@ class CowPipeline:
         return {
             "cow_id": self.cow_id,
             "device_id": self.device_id,
-            "online": silence is not None and silence <= 30.0,
+            "online": silence is not None and silence <= settings.DEVICE_OFFLINE_SECONDS,
             "last_seen": self.last_seen.isoformat(timespec="seconds") if self.last_seen else None,
             "silence": silence,
             "hz": round(self.hz(), 1),
@@ -226,4 +275,5 @@ class CowPipeline:
             "firmware": self.firmware or None,
             "rssi": self.rssi,
             "battery_mv": self.battery_mv,
+            "battery": battery_percent(self.battery_mv),
         }

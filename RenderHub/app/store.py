@@ -7,7 +7,10 @@ decisions : one document per 13 s window decision. Raw rows. A TTL index removes
 daily     : one document per cow per LOCAL day (counts per behaviour and posture).
 blocks    : one document per cow, LOCAL day and 3-hour block (0..7).
 alerts    : heat / illness / collar-offline alerts, opened and closed.
-devices   : phone push tokens registered by the Android app.
+devices   : collar health: one document per collar (battery, Wi-Fi, status,
+            last_seen, firmware).
+cows      : cow profiles (name, breed, age, device_id).
+push_tokens : phone push tokens registered by the Android app.
 models    : GridFS bucket with the uploaded model files.
 _meta     : schema version for the summary migration.
 
@@ -55,6 +58,8 @@ class Store:
         self._blocks: dict[str, dict] = {}
         self._alerts: list[dict] = []
         self._devices: dict[str, dict] = {}
+        self._collar_devices: dict[str, dict] = {}
+        self._cows: dict[str, dict] = {}
         self._models: dict[str, bytes] = {}
 
         if self.uri:
@@ -94,10 +99,13 @@ class Store:
         self.db.alerts.create_index([("cow_id", 1), ("opened_at", -1)])
         if settings.ALERT_RETENTION_DAYS > 0:
             self.db.alerts.create_index([("expire_at", 1)], expireAfterSeconds=0)
-        self.db.devices.create_index([("token", 1)], unique=True)
-        self.db.devices.create_index([("cow_id", 1)])
+        self.db.push_tokens.create_index([("token", 1)], unique=True)
+        self.db.push_tokens.create_index([("cow_id", 1)])
         if settings.DEVICE_RETENTION_DAYS > 0:
-            self.db.devices.create_index([("expire_at", 1)], expireAfterSeconds=0)
+            self.db.push_tokens.create_index([("expire_at", 1)], expireAfterSeconds=0)
+        self.db.devices.create_index([("device_id", 1)], unique=True)
+        self.db.devices.create_index([("cow_id", 1)])
+        self.db.cows.create_index([("cow_id", 1)], unique=True)
 
     # -- derived summaries ---------------------------------------------------
     @staticmethod
@@ -414,13 +422,13 @@ class Store:
         if settings.DEVICE_RETENTION_DAYS > 0:
             doc["expire_at"] = now + dt.timedelta(days=settings.DEVICE_RETENTION_DAYS)
         if self.db is not None:
-            self.db.devices.update_one({"token": token}, {"$set": doc}, upsert=True)
+            self.db.push_tokens.update_one({"token": token}, {"$set": doc}, upsert=True)
             return
         self._devices[token] = doc
 
     def remove_device_token(self, token: str) -> bool:
         if self.db is not None:
-            return self.db.devices.delete_one({"token": token}).deleted_count > 0
+            return self.db.push_tokens.delete_one({"token": token}).deleted_count > 0
         return self._devices.pop(token, None) is not None
 
     def device_tokens(self, cow_id: str | None = None) -> list[str]:
@@ -429,7 +437,7 @@ class Store:
             query: dict[str, Any] = {}
             if cow_id:
                 query = {"$or": [{"cow_id": cow_id}, {"cow_id": {"$in": ["", None]}}]}
-            return [row["token"] for row in self.db.devices.find(query, {"token": 1})]
+            return [row["token"] for row in self.db.push_tokens.find(query, {"token": 1})]
         return [doc["token"] for doc in self._devices.values()
                 if not cow_id or not doc.get("cow_id") or doc.get("cow_id") == cow_id]
 
@@ -438,8 +446,56 @@ class Store:
             query: dict[str, Any] = {}
             if cow_id:
                 query = {"$or": [{"cow_id": cow_id}, {"cow_id": {"$in": ["", None]}}]}
-            return int(self.db.devices.count_documents(query))
+            return int(self.db.push_tokens.count_documents(query))
         return len(self.device_tokens(cow_id))
+
+    # -- collar devices and cow profiles -------------------------------------
+    def ensure_cow(self, cow_id: str, device_id: str = "", name: str | None = None) -> None:
+        """Create the cow profile once; later samples do not overwrite it."""
+        doc = {"cow_id": cow_id, "name": name or cow_id,
+               "breed": "", "age": None, "device_id": device_id}
+        if self.db is not None:
+            self.db.cows.update_one({"cow_id": cow_id},
+                                    {"$setOnInsert": doc}, upsert=True)
+            return
+        self._cows.setdefault(cow_id, doc)
+
+    def cow(self, cow_id: str) -> dict | None:
+        if self.db is not None:
+            return self.db.cows.find_one({"cow_id": cow_id}, {"_id": 0})
+        row = self._cows.get(cow_id)
+        return dict(row) if row else None
+
+    def upsert_collar_device(self, device_id: str, cow_id: str, battery: int | None,
+                             battery_mv: int | None, wifi_signal: int | None,
+                             status: str, last_seen: str,
+                             firmware: str | None = None) -> None:
+        """Latest health of one collar, one document per device_id."""
+        doc = {"device_id": device_id, "cow_id": cow_id,
+               "battery": battery, "battery_mv": battery_mv,
+               "wifi_signal": wifi_signal, "status": status,
+               "last_seen": last_seen, "updated_at": iso()}
+        if firmware:
+            doc["firmware"] = firmware
+        if self.db is not None:
+            self.db.devices.update_one({"device_id": device_id},
+                                       {"$set": doc}, upsert=True)
+            return
+        self._collar_devices[device_id] = doc
+
+    def collar_device(self, device_id: str) -> dict | None:
+        if self.db is not None:
+            return self.db.devices.find_one({"device_id": device_id}, {"_id": 0})
+        row = self._collar_devices.get(device_id)
+        return dict(row) if row else None
+
+    def collar_devices(self, cow_id: str | None = None) -> list[dict]:
+        if self.db is not None:
+            query: dict[str, Any] = {"cow_id": cow_id} if cow_id else {}
+            return list(self.db.devices.find(query, {"_id": 0}))
+        rows = [dict(doc) for doc in self._collar_devices.values()
+                if not cow_id or doc.get("cow_id") == cow_id]
+        return rows
 
     # -- model files --------------------------------------------------------
     def put_model(self, name: str, data: bytes) -> None:
@@ -464,7 +520,7 @@ class Store:
         out: dict[str, Any] = {
             "mode": self.mode,
             "decisions": 0, "daily": 0, "blocks": 0, "alerts": 0,
-            "devices": 0, "models": len(self._models),
+            "devices": 0, "collars": 0, "cows": 0, "models": len(self._models),
             "retention_days": settings.DATA_RETENTION_DAYS,
             "local_offset_minutes": tk.offset_minutes(),
         }
@@ -476,7 +532,9 @@ class Store:
                 out["daily"] = int(self.db.daily.count_documents({}))
                 out["blocks"] = int(self.db.blocks.count_documents({}))
                 out["alerts"] = int(self.db.alerts.count_documents({}))
-                out["devices"] = int(self.db.devices.count_documents({}))
+                out["devices"] = int(self.db.push_tokens.count_documents({}))
+                out["collars"] = int(self.db.devices.count_documents({}))
+                out["cows"] = int(self.db.cows.count_documents({}))
                 out["models"] = int(self.db["models.files"].count_documents({}))
             except Exception as exc:  # noqa: BLE001
                 out["error"] = f"{type(exc).__name__}: {exc}"
@@ -486,4 +544,6 @@ class Store:
         out["blocks"] = len(self._blocks)
         out["alerts"] = len(self._alerts)
         out["devices"] = len(self._devices)
+        out["collars"] = len(self._collar_devices)
+        out["cows"] = len(self._cows)
         return out

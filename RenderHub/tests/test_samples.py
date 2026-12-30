@@ -130,3 +130,74 @@ def test_resent_chunk_is_ignored_and_not_stored_twice(monkeypatch):
     assert second["windows"] == 0
     assert second["device"]["total"] == settings.WINDOW_SAMPLES
     assert second["device"]["gaps"] == 0
+
+
+def _json_batch(start_seq: int, start_us: int, count: int, cow: str = COW,
+                device: str = "collar-json") -> dict:
+    samples = [
+        {"t_us": start_us + i * 40_000, "ax": 0.0, "ay": 0.0, "az": 1.0,
+         "gx": 0.0, "gy": 0.0, "gz": 0.0, "temp": 30.0}
+        for i in range(count)
+    ]
+    stamp = dt.datetime.fromtimestamp(start_us / 1_000_000.0, dt.timezone.utc)
+    return {
+        "cow_id": cow, "device_id": device,
+        "sequence": start_seq, "timestamp": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "frequency": 25, "firmware": "collar-cloud-3", "rssi": -62,
+        "battery_mv": 4155, "samples": samples,
+    }
+
+
+def test_json_batches_roll_the_window_and_save_device_and_cow(monkeypatch):
+    monkeypatch.setattr(settings, "API_KEY", "test-key")
+    monkeypatch.setattr(settings, "DEVICE_API_KEY", "test-key")
+    runtime = make_runtime()
+    monkeypatch.setattr(main, "runtime", runtime)
+    client = TestClient(main.app)
+    headers = {"Content-Type": "application/json", "X-API-Key": "test-key"}
+
+    end = dt.datetime.now(dt.timezone.utc).replace(microsecond=0) - dt.timedelta(minutes=1)
+    start_us = int((end.timestamp() - 20) * 1_000_000)
+    # 6 batches of 50 = 300 samples: window not full yet.
+    for b in range(6):
+        body = _json_batch(b * 50, start_us + b * 50 * 40_000, 50)
+        reply = client.post("/api/samples", json=body, headers=headers)
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["windows"] == 0
+
+    # Batch 7 fills the 325-sample window -> one decision.
+    body = _json_batch(300, start_us + 300 * 40_000, 50)
+    reply = client.post("/api/samples", json=body, headers=headers).json()
+    assert reply["windows"] == 1
+    decision = reply["last"]
+    assert decision["behavior"] in settings.BEHAVIORS
+    assert decision["posture"] in settings.POSTURES
+    for key in ("confidence", "timestamp", "model_version", "at"):
+        assert decision.get(key) not in (None, ""), key
+
+    # Batch 8 rolls the window by 50 samples -> one more decision.
+    body = _json_batch(350, start_us + 350 * 40_000, 50)
+    reply = client.post("/api/samples", json=body, headers=headers).json()
+    assert reply["windows"] == 1
+
+    # A resent batch (same sequence and time) changes nothing.
+    again = client.post("/api/samples", json=body, headers=headers).json()
+    assert again["windows"] == 0
+    assert again["device"]["total"] == 400
+
+    # devices and cows collections are filled.
+    collar = runtime.store.collar_device("collar-json")
+    assert collar["cow_id"] == COW
+    assert collar["battery_mv"] == 4155
+    assert collar["wifi_signal"] == -62
+    assert collar["status"] == "ONLINE"
+    assert collar["battery"] == 95
+    assert runtime.store.cow(COW)["device_id"] == "collar-json"
+
+    # Path endpoints return the same data as the query endpoints.
+    for path in (f"/api/state/{COW}", f"/api/decisions/{COW}",
+                 "/api/device/collar-json", f"/api/timeline/{COW}"):
+        got = client.get(path)
+        assert got.status_code == 200, path
+    assert client.get("/api/device/collar-json").json()["online"] is True
+    assert len(runtime.store.decisions(COW)) == 2

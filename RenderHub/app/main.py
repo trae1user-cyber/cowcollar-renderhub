@@ -24,7 +24,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -158,13 +158,35 @@ app.add_middleware(GZipMiddleware, minimum_size=700)
 
 
 # -- helpers -------------------------------------------------------------------
-def check_key(x_api_key: str | None) -> None:
-    if settings.API_KEY and x_api_key != settings.API_KEY:
+def check_key(x_api_key: str | None, expected: str = "") -> None:
+    """Reject a wrong or missing key. Empty expected falls back to API_KEY."""
+    needed = expected or settings.API_KEY
+    if needed and x_api_key != needed:
         raise HTTPException(status_code=401, detail="Bad or missing X-API-Key")
 
 
+def check_app_key(x_api_key: str | None, key: str | None = None) -> None:
+    """Phone endpoints. Open unless APP_API_KEY is set on Render."""
+    needed = settings.APP_API_KEY
+    if needed and x_api_key != needed and key != needed:
+        raise HTTPException(status_code=401, detail="Bad or missing X-API-Key")
+
+
+def require_app(x_api_key: str | None = Header(default=None),
+                key: str | None = Query(default=None)) -> None:
+    """FastAPI dependency for phone GET routes (skipped on direct calls)."""
+    check_app_key(x_api_key, key)
+
+
 def parse_samples(body: bytes, content_type: str) -> tuple[list[tuple[int, float, list[float]]], dict]:
-    """Accept JSON batches or plain CSV lines (the same line the collar prints)."""
+    """Accept JSON batches or plain CSV lines (the same line the collar prints).
+
+    JSON batch format (2 s batch from the collar):
+      {cow_id, device_id, sequence, timestamp, frequency, samples:[{t_us, ax,
+       ay, az, gx, gy, gz, temp}, ...]}
+    Old formats still work: rows as [seq, t_us, ...] lists, CSV text, or a
+    JSON object with "lines" as CSV text.
+    """
     rows: list[tuple[int, float, list[float]]] = []
     meta: dict = {}
 
@@ -191,13 +213,62 @@ def parse_samples(body: bytes, content_type: str) -> tuple[list[tuple[int, float
             raise HTTPException(status_code=400, detail=f"bad JSON: {exc}") from exc
         if not isinstance(data, dict):
             raise HTTPException(status_code=400, detail="JSON body must be an object")
-        meta = {"cow_id": data.get("cow_id"), "device_id": data.get("device_id")}
+        meta = {"cow_id": data.get("cow_id"), "device_id": data.get("device_id"),
+                "firmware": data.get("firmware"), "rssi": data.get("rssi"),
+                "battery_mv": data.get("battery_mv")}
+        try:
+            frequency = float(data.get("frequency") or settings.SAMPLE_RATE_HZ)
+        except (TypeError, ValueError):
+            frequency = float(settings.SAMPLE_RATE_HZ)
+        if frequency <= 0:
+            frequency = float(settings.SAMPLE_RATE_HZ)
+        base_ms: float | None = None
+        stamp = data.get("timestamp") or data.get("time")
+        if isinstance(stamp, (int, float)):
+            base_ms = float(stamp) if float(stamp) > 1.0e11 else float(stamp) * 1000.0
+        elif isinstance(stamp, str) and stamp.strip():
+            try:
+                moment = dt.datetime.fromisoformat(stamp.strip().replace("Z", "+00:00"))
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=dt.timezone.utc)
+                base_ms = moment.timestamp() * 1000.0
+            except ValueError:
+                base_ms = None
+        base_seq: int | None = None
+        if data.get("sequence") is not None:
+            try:
+                base_seq = int(float(data["sequence"]))
+            except (TypeError, ValueError):
+                base_seq = None
         samples = data.get("samples") or data.get("rows") or data.get("lines") or []
         if isinstance(samples, str):
             samples = samples.splitlines()
-        for item in samples:
+        for index, item in enumerate(samples):
             if isinstance(item, str):
                 add_line(item)
+                continue
+            if isinstance(item, dict):
+                try:
+                    vector = [float(item[k]) for k in
+                              ("ax", "ay", "az", "gx", "gy", "gz")]
+                except (KeyError, TypeError, ValueError):
+                    continue
+                t_us = item.get("t_us", item.get("timestamp_us"))
+                try:
+                    if t_us is not None:
+                        t_ms = float(t_us) / 1000.0
+                    elif base_ms is not None:
+                        t_ms = base_ms + index * 1000.0 / frequency
+                    else:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                fallback_seq = (base_seq + index) if base_seq is not None else index
+                try:
+                    seq = int(float(item.get("seq", fallback_seq)))
+                except (TypeError, ValueError):
+                    seq = fallback_seq
+                rows.append((seq, t_ms, vector))
                 continue
             if not isinstance(item, (list, tuple)) or len(item) < 8:
                 continue
@@ -257,7 +328,7 @@ async def post_samples(request: Request,
                        x_firmware: str | None = Header(default=None),
                        x_rssi: str | None = Header(default=None),
                        x_battery_mv: str | None = Header(default=None)):
-    check_key(x_api_key)
+    check_key(x_api_key, settings.DEVICE_API_KEY)
     body = await request.body()
     if len(body) > 2_000_000:
         raise HTTPException(status_code=413, detail="batch too large (max 2 MB)")
@@ -268,11 +339,14 @@ async def post_samples(request: Request,
     device = (x_device_id or meta.get("device_id") or settings.DEVICE_ID).strip() or settings.DEVICE_ID
     rt = get_runtime()
     pipeline = rt.pipeline_for(cow, device)
-    pipeline.note_device(
-        firmware=(x_firmware or "").strip() or None,
-        rssi=_header_int(x_rssi, -150, 0),
-        battery_mv=_header_int(x_battery_mv, 0, 6000),
-    )
+    firmware = (x_firmware or "").strip() or str(meta.get("firmware") or "").strip() or None
+    rssi = _header_int(x_rssi, -150, 0)
+    if rssi is None:
+        rssi = _header_int(meta.get("rssi"), -150, 0)
+    battery_mv = _header_int(x_battery_mv, 0, 6000)
+    if battery_mv is None:
+        battery_mv = _header_int(meta.get("battery_mv"), 0, 6000)
+    pipeline.note_device(firmware=firmware, rssi=rssi, battery_mv=battery_mv)
     # The last row's t_ms anchors the batch time, so stored batches uploaded
     # later get their real time in the database.
     decisions = pipeline.add_many(rows, end_t_ms=rows[-1][1])
@@ -293,7 +367,7 @@ async def post_samples(request: Request,
 async def upload_model(request: Request,
                        file: str = Query(..., description="file name"),
                        x_api_key: str | None = Header(default=None)):
-    check_key(x_api_key)
+    check_key(x_api_key, settings.ADMIN_API_KEY)
     if file not in settings.MODEL_FILES:
         raise HTTPException(status_code=400,
                             detail=f"file must be one of {list(settings.MODEL_FILES)}")
@@ -333,7 +407,7 @@ async def upload_model(request: Request,
 
 @app.post("/api/model/reload")
 def reload_model(x_api_key: str | None = Header(default=None)):
-    check_key(x_api_key)
+    check_key(x_api_key, settings.ADMIN_API_KEY)
     rt = get_runtime()
     ok = rt.reload_model()
     return {"ok": ok, "error": rt.predictor.error, "model": rt.predictor.info()}
@@ -398,7 +472,7 @@ def push_status(cow_id: str | None = None):
 
 # -- what the phone app reads --------------------------------------------------
 @app.get("/api/state")
-def state(cow_id: str | None = None):
+def state(cow_id: str | None = None, _: None = Depends(require_app)):
     rt = get_runtime()
     cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
     now = _utcnow()
@@ -440,10 +514,16 @@ def state(cow_id: str | None = None):
     }
 
 
+@app.get("/api/state/{cow_id}")
+def state_cow(cow_id: str, _: None = Depends(require_app)):
+    return state(cow_id=cow_id)
+
+
 @app.get("/api/decisions")
 def decisions(cow_id: str | None = None,
               hours: float = Query(24.0, ge=0.1, le=24 * 60),
-              limit: int = Query(50, ge=1, le=1000)):
+              limit: int = Query(50, ge=1, le=1000),
+              _: None = Depends(require_app)):
     rt = get_runtime()
     cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
     since = _iso(_utcnow() - dt.timedelta(hours=hours))
@@ -451,9 +531,18 @@ def decisions(cow_id: str | None = None,
             "decisions": rt.store.decisions(cow, since=since, limit=limit)}
 
 
+@app.get("/api/decisions/{cow_id}")
+def decisions_cow(cow_id: str,
+                  hours: float = Query(24.0, ge=0.1, le=24 * 60),
+                  limit: int = Query(50, ge=1, le=1000),
+                  _: None = Depends(require_app)):
+    return decisions(cow_id=cow_id, hours=hours, limit=limit)
+
+
 @app.get("/api/timeline")
 def timeline(cow_id: str | None = None,
-             hours: int = Query(24, ge=1, le=24 * 21)):
+             hours: int = Query(24, ge=1, le=24 * 21),
+             _: None = Depends(require_app)):
     rt = get_runtime()
     cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
 
@@ -467,9 +556,16 @@ def timeline(cow_id: str | None = None,
     return cached(rt, f"timeline:{cow}:{hours}", 15.0, build)
 
 
+@app.get("/api/timeline/{cow_id}")
+def timeline_cow(cow_id: str, hours: int = Query(24, ge=1, le=24 * 21),
+                 _: None = Depends(require_app)):
+    return timeline(cow_id=cow_id, hours=hours)
+
+
 @app.get("/api/days")
 def days(cow_id: str | None = None,
-         days: int = Query(14, ge=1, le=60)):
+         days: int = Query(14, ge=1, le=60),
+         _: None = Depends(require_app)):
     """Daily rows for comparisons: today, yesterday, averages, baseline."""
     rt = get_runtime()
     cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
@@ -497,9 +593,16 @@ def days(cow_id: str | None = None,
             "baseline": base, "days": out}
 
 
+@app.get("/api/days/{cow_id}")
+def days_cow(cow_id: str, days: int = Query(14, ge=1, le=60),
+             _: None = Depends(require_app)):
+    return days(cow_id=cow_id, days=days)
+
+
 @app.get("/api/compare")
 def compare(cow_id: str | None = None,
-            days: int = Query(14, ge=1, le=60)):
+            days: int = Query(14, ge=1, le=60),
+            _: None = Depends(require_app)):
     """Day-wise graphs + 3-hour block baseline comparison from Render."""
     rt = get_runtime()
     cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
@@ -508,7 +611,7 @@ def compare(cow_id: str | None = None,
 
 
 @app.get("/api/insights")
-def insight_summary(cow_id: str | None = None):
+def insight_summary(cow_id: str | None = None, _: None = Depends(require_app)):
     rt = get_runtime()
     cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
     rt.evaluate_if_due(cow)
@@ -518,7 +621,8 @@ def insight_summary(cow_id: str | None = None):
 
 @app.get("/api/dashboard")
 def dashboard(cow_id: str | None = None,
-              days: int = Query(14, ge=1, le=60)):
+              days: int = Query(14, ge=1, le=60),
+              _: None = Depends(require_app)):
     """Everything the slow app screens need, in one request.
 
     One HTTPS round trip instead of four makes the phone app much faster on a
@@ -537,6 +641,24 @@ def dashboard(cow_id: str | None = None,
         "decisions": decisions(cow_id=cow, hours=24.0, limit=40),
         "compare": compare(cow_id=cow, days=days),
     }
+
+
+@app.get("/api/device/{device_id}")
+def device_status(device_id: str, _: None = Depends(require_app)):
+    """Collar health: battery, Wi-Fi signal, status and last_seen."""
+    rt = get_runtime()
+    for pipeline in getattr(rt, "pipelines", {}).values():
+        if pipeline.device_id == device_id:
+            return {"ok": True, **pipeline.device_state()}
+    doc = rt.store.collar_device(device_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail=f"unknown device {device_id}")
+    seen = tk.parse_iso(doc.get("last_seen"))
+    online = False
+    if seen is not None:
+        online = (_utcnow() - seen).total_seconds() <= settings.DEVICE_OFFLINE_SECONDS
+    return {"ok": True, **doc, "online": online,
+            "status": "ONLINE" if online else "OFFLINE"}
 
 
 @app.get("/api/health")

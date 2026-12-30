@@ -65,6 +65,13 @@ MONGODB_DB = get("MONGODB_DB", "cowcollar").strip()
 #: Shared secret. Every POST (samples, model upload) must send it in X-API-Key.
 #: Empty = no check (local test only).
 API_KEY = get("API_KEY", "").strip()
+#: Collar devices (POST /api/samples) use this key. Empty = use API_KEY.
+DEVICE_API_KEY = get("DEVICE_API_KEY", "").strip()
+#: Model upload and reload (admin) use this key. Empty = use API_KEY.
+ADMIN_API_KEY = get("ADMIN_API_KEY", "").strip()
+#: Phone app GET endpoints use this key in X-API-Key (or ?key=).
+#: Empty = phone endpoints are open (the current setup; the app sends no key).
+APP_API_KEY = get("APP_API_KEY", "").strip()
 
 # -- push notifications (Android app) ----------------------------------------
 #: Firebase service account JSON, plain or base64. Empty = push is skipped;
@@ -84,6 +91,12 @@ SAMPLE_RATE_HZ = int(get("SAMPLE_RATE_HZ", "25"))
 WINDOW_SECONDS = 13
 WINDOW_SAMPLES = SAMPLE_RATE_HZ * WINDOW_SECONDS
 USE_POSTURE_CONTEXT = True
+#: Rolling window: after this many new samples, predict again on the active
+#: window. 25 = once per second at 25 Hz. A 2 s collar batch (50 samples)
+#: makes one decision per batch.
+PREDICT_EVERY_SAMPLES = int(get("PREDICT_EVERY_SAMPLES", "25"))
+#: A collar with no new samples for this many seconds is shown as OFFLINE.
+DEVICE_OFFLINE_SECONDS = float(get("DEVICE_OFFLINE_SECONDS", "30"))
 
 # -- gravity / movement split (must match training) --------------------------
 GRAVITY_ALPHA = 0.04
