@@ -638,9 +638,31 @@ def dashboard(cow_id: str | None = None,
         "state": state(cow_id=cow),
         "insights": insight_summary(cow_id=cow),
         "timeline": timeline(cow_id=cow, hours=24),
-        "decisions": decisions(cow_id=cow, hours=24.0, limit=40),
+        "decisions": decisions(cow_id=cow, hours=24.0, limit=150),
         "compare": compare(cow_id=cow, days=days),
     }
+
+
+@app.get("/api/signal")
+def signal_live(cow_id: str | None = None,
+                seconds: float = Query(10.0, ge=1.0, le=15.0),
+                _: None = Depends(require_app)):
+    """Last few seconds of raw samples for the live signal graphs."""
+    rt = get_runtime()
+    cow = (cow_id or settings.COW_ID).strip() or settings.COW_ID
+    pipeline = rt.pipeline_for(cow)
+    state_now = pipeline.device_state()
+    samples = pipeline.recent_samples(seconds)
+    return {"ok": True, "cow_id": cow, "device_id": pipeline.device_id,
+            "hz": state_now.get("hz"), "online": state_now.get("online"),
+            "window_seconds": seconds,
+            "samples": samples}
+
+
+@app.get("/api/signal/{cow_id}")
+def signal_cow(cow_id: str, seconds: float = Query(10.0, ge=1.0, le=15.0),
+               _: None = Depends(require_app)):
+    return signal_live(cow_id=cow_id, seconds=seconds)
 
 
 @app.get("/api/device/{device_id}")

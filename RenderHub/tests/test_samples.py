@@ -201,3 +201,12 @@ def test_json_batches_roll_the_window_and_save_device_and_cow(monkeypatch):
         assert got.status_code == 200, path
     assert client.get("/api/device/collar-json").json()["online"] is True
     assert len(runtime.store.decisions(COW)) == 2
+
+    # Live signal endpoint: last seconds of raw samples as rows of 7 numbers.
+    signal = client.get("/api/signal?seconds=10")
+    assert signal.status_code == 200
+    payload = signal.json()
+    assert payload["ok"] is True and payload["cow_id"] == COW
+    assert len(payload["samples"]) > 0
+    assert len(payload["samples"][0]) == 7
+    assert client.get(f"/api/signal/{COW}").status_code == 200

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""renderupload: send the current v3 model to Render and load it there.
+"""renderupload: send the model in RenderHub/models to Render and load it there.
+
+RenderHub is self-contained: it does not read any other project folder.
+To change the model, copy the three trained files into RenderHub/models
+(or pass --src FOLDER), then run this tool.
 
 What it does
 ------------
 1. Takes behavior_model.joblib, posture_model.joblib and model_meta.json from
-   CowCollar_v3/models (or --src).
-2. Copies them into RenderHub/models (the repo snapshot used as a fallback).
-3. POSTs each file to RENDER_URL/api/model/upload with the X-API-Key header.
+   RenderHub/models (or --src FOLDER).
+2. POSTs each file to RENDER_URL/api/model/upload with the X-API-Key header.
    The Render service stores them in MongoDB GridFS and reloads the predictor
    at once. No git push, no redeploy, no restart.
 
@@ -27,7 +30,7 @@ from pathlib import Path
 
 HUB = Path(__file__).resolve().parent.parent
 FILES = ("behavior_model.joblib", "posture_model.joblib", "model_meta.json")
-DEFAULT_SRC = HUB.parent / "CowCollar_v3" / "models"
+DEFAULT_SRC = HUB / "models"
 
 
 def read_dotenv() -> dict[str, str]:
@@ -72,7 +75,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Upload the current cow collar model to Render.")
     parser.add_argument("--url", default="", help="Render service URL, e.g. https://name.onrender.com")
     parser.add_argument("--key", default="", help="API_KEY value set on Render")
-    parser.add_argument("--src", default=str(DEFAULT_SRC), help="folder with the v3 model files")
+    parser.add_argument("--src", default=str(DEFAULT_SRC), help="folder with the model files")
     parser.add_argument("--timeout", type=float, default=180.0,
                         help="seconds to wait per request (free Render can be asleep)")
     args = parser.parse_args()
@@ -96,7 +99,7 @@ def main() -> int:
     missing = [name for name in FILES if not (src / name).exists()]
     if missing:
         print(f"Missing model files in {src}: {', '.join(missing)}")
-        print("Train the model first (CowCollar_v3: Train Model.bat), then run renderupload again.")
+        print(f"Copy the three trained model files into {DEFAULT_SRC}, then run renderupload again.")
         return 1
 
     meta = json.loads((src / "model_meta.json").read_text(encoding="utf-8"))
@@ -105,12 +108,13 @@ def main() -> int:
           f"| behavior acc {(meta.get('behavior', {}).get('scores') or {}).get('accuracy')}")
     print(f"Target : {url}")
 
-    # 1. keep the repo snapshot in sync
+    # 1. keep the RenderHub/models snapshot in sync (no other folder is used)
     snapshot = HUB / "models"
     snapshot.mkdir(parents=True, exist_ok=True)
-    for name in FILES:
-        shutil.copyfile(src / name, snapshot / name)
-    print("Copied model files to RenderHub/models/")
+    if src.resolve() != snapshot.resolve():
+        for name in FILES:
+            shutil.copyfile(src / name, snapshot / name)
+        print("Copied model files to RenderHub/models/")
 
     # 2. upload (meta last: the server checks it before loading)
     for name in FILES:

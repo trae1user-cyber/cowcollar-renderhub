@@ -3,7 +3,7 @@
 The cloud half of the cow collar. It runs on Render and does five jobs:
 
 1. Receives collar samples over HTTPS (`POST /api/samples`).
-2. Turns every 325 samples (13 s at 25 Hz) into one decision with the v3 model.
+2. Keeps a rolling 325-sample window (13 s at 25 Hz) per collar and makes a new decision on each 2 s batch.
 3. Saves each decision in MongoDB Atlas.
 4. Computes baseline, heat, illness, collar-offline and baseline-change alerts from the stored data.
 5. Serves a phone page (installable web app) that looks like a smart-band app.
@@ -70,14 +70,16 @@ is needed.
    RENDER_URL=https://<your-service>.onrender.com
    API_KEY=<same key as on Render>
    ```
-2. Train in `CowCollar_v3` as usual (`Train Model.bat`).
+2. Copy `behavior_model.joblib`, `posture_model.joblib` and `model_meta.json`
+   into `RenderHub/models`. RenderHub is self-contained and reads no other
+   project folder.
 3. Run `renderupload.bat` (double-click, or type it in a terminal inside
-   `RenderHub`). On macOS/Linux: `sh renderupload.sh`.
+   `RenderHub`). On macOS/Linux: `sh renderupload.sh`. Use `--src FOLDER` to
+   take the files from another folder.
 
-What it does: copies `behavior_model.joblib`, `posture_model.joblib` and
-`model_meta.json` from `CowCollar_v3/models` into `RenderHub/models`, then
-POSTs them to `/api/model/upload`. The server checks the metadata, stores the
-files in MongoDB GridFS, reloads the model at once, and prints the new accuracy.
+What it does: takes the three files from `RenderHub/models`, then POSTs them
+to `/api/model/upload`. The server checks the metadata, stores the files in
+MongoDB GridFS, reloads the model at once, and prints the new accuracy.
 No redeploy and no restart. A restart later loads the same model from MongoDB.
 
 If the free service was asleep, the first request can time out. Open the URL in
@@ -207,7 +209,9 @@ Database `cowcollar` has these collections:
 | `daily` | per local day counts per behaviour/posture | forever |
 | `blocks` | per local day and 3-hour block counts | forever |
 | `alerts` | heat, illness, offline alerts | 365 days (TTL) |
-| `devices` | phone push tokens | 400 days without refresh (TTL) |
+| `devices` | collar health: battery, Wi-Fi signal, status, last_seen | latest copy per collar |
+| `cows` | cow profiles: name, breed, age, device_id | forever |
+| `push_tokens` | phone push tokens | 400 days without refresh (TTL) |
 | `models.files/chunks` | uploaded model files (GridFS) | latest copy |
 | `_meta` | summary schema version | forever |
 

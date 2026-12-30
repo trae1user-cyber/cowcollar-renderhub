@@ -1,5 +1,5 @@
 @echo off
-rem renderupload - send the current CowCollar_v3 model to Render and reload it.
+rem renderupload - upload the model in RenderHub\models to Render and reload it.
 setlocal
 cd /d "%~dp0"
 where python >nul 2>nul

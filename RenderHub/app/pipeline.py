@@ -45,6 +45,10 @@ class CowPipeline:
         self.smoother = Smoother()
         # Rolling window: always the newest WINDOW_SAMPLES samples.
         self._rows: deque[list[float]] = deque(maxlen=settings.WINDOW_SAMPLES)
+        # Newest raw samples with their collar time (last 15 s), for the live
+        # signal graphs in the phone app (same graphs as the v3 live page).
+        self._recent: deque[tuple[float, list[float]]] = deque(
+            maxlen=settings.SAMPLE_RATE_HZ * 15)
         self._new_since_predict = 0
         self._last_t_ms: float | None = None
         self._last_t_us: float | None = None
@@ -124,6 +128,7 @@ class CowPipeline:
                     if self._last_t_ms - t_ms > 1000.0:
                         # collar rebooted
                         self._rows.clear()
+                        self._recent.clear()
                         self._new_since_predict = 0
                         self._sample_t.clear()
                         self.smoother.reset()
@@ -139,6 +144,7 @@ class CowPipeline:
                 while self._sample_t and self._sample_t[0] < t_ms - 5000.0:
                     self._sample_t.popleft()
                 self._rows.append(list(vector))
+                self._recent.append((t_ms, list(vector)))
                 self._new_since_predict += 1
 
             # Rolling window: once 13 s are buffered, decide again after every
@@ -246,6 +252,16 @@ class CowPipeline:
     def reset_smoother(self) -> None:
         with self._lock:
             self.smoother.reset()
+
+    def recent_samples(self, seconds: float = 10.0) -> list[list[float]]:
+        """Raw rows for the live graphs: [[t_ms, ax, ay, az, gx, gy, gz], ...]."""
+        with self._lock:
+            if not self._recent:
+                return []
+            last_t = self._last_t_ms if self._last_t_ms is not None else self._recent[-1][0]
+            since = last_t - float(seconds) * 1000.0
+            return [[round(t, 1)] + [round(float(v), 4) for v in vec]
+                    for t, vec in self._recent if t >= since]
 
     def hz(self) -> float:
         """Collar sample rate from sample time, not from when the POST arrived."""
