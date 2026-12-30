@@ -36,6 +36,9 @@ class CowPipeline:
         self._last_t_ms: float | None = None
         self._last_t_us: float | None = None
         self._last_seq: int | None = None
+        # Sample timestamps from the collar (last 5 s) to show the real sample
+        # rate, even when one batch arrives in a single burst.
+        self._sample_t: deque[float] = deque()
         # Clock anchor for one POST: wall time when the batch arrived and the
         # t_ms of its last sample. A window that ended earlier in the batch is
         # back-dated by the difference, so a batch uploaded later still gets
@@ -107,6 +110,7 @@ class CowPipeline:
                     if self._last_t_ms - t_ms > 1000.0:
                         # collar rebooted
                         self._rows.clear()
+                        self._sample_t.clear()
                         self.smoother.reset()
                         self.discarded += 1
                     elif t_ms - self._last_t_ms > settings.MAX_SAMPLE_GAP_S * 1000.0:
@@ -115,6 +119,9 @@ class CowPipeline:
                         self._rows.clear()
                         self.smoother.reset()
                 self._last_t_ms = t_ms
+                self._sample_t.append(t_ms)
+                while self._sample_t and self._sample_t[0] < t_ms - 5000.0:
+                    self._sample_t.popleft()
                 self._rows.append(list(vector))
 
                 if len(self._rows) >= settings.WINDOW_SAMPLES:
@@ -192,15 +199,11 @@ class CowPipeline:
             self.smoother.reset()
 
     def hz(self) -> float:
-        from time import monotonic
-
-        now_mono = monotonic()
-        while self._arrivals and now_mono - self._arrivals[0] > 5.0:
-            self._arrivals.popleft()
-        if len(self._arrivals) < 2:
+        """Collar sample rate from sample time, not from when the POST arrived."""
+        if len(self._sample_t) < 2:
             return 0.0
-        span = self._arrivals[-1] - self._arrivals[0]
-        return 0.0 if span <= 0 else (len(self._arrivals) - 1) / span
+        span = (self._sample_t[-1] - self._sample_t[0]) / 1000.0
+        return 0.0 if span <= 0 else (len(self._sample_t) - 1) / span
 
     def device_state(self) -> dict:
         now = _now()
